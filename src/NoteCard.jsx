@@ -69,7 +69,7 @@ function NoteText({ pageId }) {
 export function NotePicker({ boardId, onPick, onClose }) {
   const [q, setQ] = useState("");
   const list = getPages()
-    .filter((p) => p.type !== "board" && !p.trashed && titleOf(p).toLowerCase().includes(q.trim().toLowerCase()))
+    .filter((p) => (p.type || "doc") === "doc" && !p.trashed && titleOf(p).toLowerCase().includes(q.trim().toLowerCase()))
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
     .slice(0, 30);
   return (

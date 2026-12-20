@@ -168,7 +168,7 @@ export function GraphView({ ctx }) {
       .selectAll("g")
       .data(nodes)
       .join("g")
-      .attr("class", (d) => "g-node" + (d.p.type === "board" ? " board" : ""))
+      .attr("class", (d) => "g-node" + (d.p.type === "board" ? " board" : d.p.type === "mindmap" ? " mind" : ""))
       .style("cursor", "pointer");
     const r = (d) => 5 + Math.min(10, Math.sqrt(d.deg) * 2.5);
     node.append("circle").attr("r", r);

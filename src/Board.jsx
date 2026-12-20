@@ -3,8 +3,9 @@ import { createPortal } from "react-dom";
 import { Excalidraw, MainMenu, getSceneVersion, restoreElements, useHandleLibrary } from "@excalidraw/excalidraw";
 import "@excalidraw/excalidraw/index.css";
 import { store, CLIENT_ID } from "./store.js";
-import { actions, getPage } from "./registry.js";
+import { actions, getPage, touchPage } from "./registry.js";
 import { NoteCard, NotePicker, noteIdOf, noteLink } from "./NoteCard.jsx";
+
 
 // 物件貼齊：記住自己的選擇（預設開啟）
 const snapPref = () => {
@@ -171,6 +172,7 @@ function BoardInner({ pageId, initial, theme }) {
     if (links.join() !== (getPage(pageId)?.links || []).join()) actions.updatePage(pageId, { links });
     if (body.length > 950_000) alert("這個白板內容太大，可能無法同步。建議分成兩個白板。");
     store.putContent(pageId, { body, clientId: CLIENT_ID, savedAt: Date.now() }).catch(() => {});
+    touchPage(pageId);
   };
 
   const [snap, setSnap] = useState(snapPref());

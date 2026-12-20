@@ -23,8 +23,8 @@ export const actions = {
   theme: "light",
 };
 
-export const titleOf = (p) => p?.title?.trim() || (p?.type === "board" ? "未命名白板" : "未命名");
-export const iconOf = (p) => p?.icon || (p?.type === "board" ? "🖼️" : "📄");
+export const titleOf = (p) => p?.title?.trim() || (p?.type === "board" ? "未命名白板" : p?.type === "mindmap" ? "未命名心智圖" : "未命名");
+export const iconOf = (p) => p?.icon || (p?.type === "board" ? "🖼️" : p?.type === "mindmap" ? "🧠" : "📄");
 
 // 找出內容裡連到的頁面（頁面連結、嵌入的白板）
 export function linkedIds(blocks) {
@@ -38,4 +38,22 @@ export function linkedIds(blocks) {
   };
   walk(blocks);
   return [...out].sort();
+}
+
+// 更新「最後編輯時間」：一直在改的時候最多 15 秒更新一次，停手後也會補上最後一次
+// （最近編輯、AI 資料夾自動同步都靠這個判斷有沒有改過）
+const touchState = {};
+export function touchPage(id) {
+  const st = touchState[id] || (touchState[id] = { last: 0, timer: null });
+  const wait = 15000 - (Date.now() - st.last);
+  if (wait <= 0) {
+    st.last = Date.now();
+    actions.updatePage(id, {});
+  } else if (!st.timer) {
+    st.timer = setTimeout(() => {
+      st.timer = null;
+      st.last = Date.now();
+      actions.updatePage(id, {});
+    }, wait);
+  }
 }

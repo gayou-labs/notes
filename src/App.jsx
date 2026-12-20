@@ -12,10 +12,15 @@ import {
   clearLocalData,
 } from "./store.js";
 import Editor from "./Editor.jsx";
-import { setPageIndex, actions } from "./registry.js";
+import { setPageIndex, actions, touchPage } from "./registry.js";
 import { BacklinksPanel } from "./Links.jsx";
+import { pageToMarkdown, pageToZip, planTemplate } from "./md.js";
+import * as ai from "./aisync.js";
+import { useInbox, refreshInbox, clearAutoNote, autoScope, retryAuto, isSynced } from "./inbox.js";
 
 const Board = lazy(() => import("./Board.jsx"));
+const MindMap = lazy(() => import("./MindMap.jsx"));
+const InboxView = lazy(() => import("./Inbox.jsx"));
 const GraphView = lazy(() => import("./Links.jsx").then((m) => ({ default: m.GraphView })));
 
 const EMOJIS = "📝 📒 📓 📔 📕 📗 📘 📙 📚 📄 📋 📌 📎 🗂️ 🗓️ 📅 ⏰ ✅ ☑️ ⭐ 💡 🔖 🏷️ 🧠 💬 🎯 🚀 🛠️ 🔧 ⚙️ 💻 🖥️ 📱 🎨 🖌️ ✏️ 🖍️ 📷 🎬 🎵 🍀 🌱 🌸 🔥 💧 ☀️ 🌙 ❤️ 🧡 💛 💚 💙 💜 🖤 🏠 ✈️ 🍳 ☕ 🐱 🐶".split(" ");
@@ -23,8 +28,8 @@ const EMOJIS = "📝 📒 📓 📔 📕 📗 📘 📙 📚 📄 📋 📌 📎
 /* ---------------- 小工具 ---------------- */
 const now = () => Date.now();
 const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0) || (a.createdAt ?? 0) - (b.createdAt ?? 0);
-const titleOf = (p) => p?.title?.trim() || (p?.type === "board" ? "未命名白板" : "未命名");
-const iconOf = (p) => p?.icon || (p?.type === "board" ? "🖼️" : "📄");
+const titleOf = (p) => p?.title?.trim() || (p?.type === "board" ? "未命名白板" : p?.type === "mindmap" ? "未命名心智圖" : "未命名");
+const iconOf = (p) => p?.icon || (p?.type === "board" ? "🖼️" : p?.type === "mindmap" ? "🧠" : "📄");
 
 function useHashRoute() {
   const get = () => {
@@ -148,7 +153,7 @@ export default function App() {
     [pages],
   );
 
-  const createPage = async ({ parentId = null, type = "doc", open = true, title = "" } = {}) => {
+  const createPage = async ({ parentId = null, type = "doc", open = true, title = "", blocks = null } = {}) => {
     const siblings = kids(parentId);
     const p = {
       id: uid16(),
@@ -161,8 +166,9 @@ export default function App() {
       updatedAt: now(),
       trashed: false,
       favorite: false,
-      fullWidth: type === "board",
+      fullWidth: type !== "doc",
     };
+    if (blocks) store.putContent(p.id, { body: JSON.stringify(blocks), clientId: "template", savedAt: now() }).catch(() => {});
     store.putPage(p).catch(() => {});
     if (parentId) setExpanded(parentId, true);
     if (open) go("p/" + p.id);
@@ -170,6 +176,42 @@ export default function App() {
   };
   const updatePage = (id, patch) => store.putPage({ id, ...patch, updatedAt: now() }).catch(() => {});
   useEffect(() => setPageIndex(pages), [pages]);
+  // AI 資料夾：標記的頁面有改動時，過一會兒自動同步到 GitHub（只有設定了鑰匙的裝置會做）
+  const aiSig = useRef(null);
+  useEffect(() => {
+    if (!pages || !ai.isConfigured()) return;
+    const byIdNow = Object.fromEntries(pages.map((p) => [p.id, p]));
+    const kidsNow = (pid) => pages.filter((p) => (p.parentId || null) === pid && !p.trashed).sort(byOrder);
+    const kidsSig = (pid) => kidsNow(pid).filter((c) => !c.aiExclude);
+    const roots = ai.syncedRoots(pages, byIdNow);
+    const sig = roots.map((r) => r.id).join(",") + "#" + ai.signature(roots, kidsSig, byIdNow);
+    if (sig === aiSig.current) return;
+    const first = aiSig.current === null;
+    aiSig.current = sig;
+    const t = setTimeout(() => ai.syncNow({ pages, byId: byIdNow, kids: kidsNow }).catch(() => {}), first ? 5000 : 15000);
+    return () => clearTimeout(t);
+  }, [pages]);
+  // AI 建議收件匣：開啟後、回到畫面時、每 10 分鐘看一次 GitHub 有沒有新建議
+  const inbox = useInbox();
+  useEffect(() => {
+    if (!user) return;
+    let last = 0;
+    const run = () => {
+      if (Date.now() - last < 60_000) return;
+      last = Date.now();
+      refreshInbox();
+    };
+    const t = setTimeout(run, 4000);
+    const iv = setInterval(run, 10 * 60_000);
+    const vis = () => document.visibilityState === "visible" && run();
+    document.addEventListener("visibilitychange", vis);
+    return () => (clearTimeout(t), clearInterval(iv), document.removeEventListener("visibilitychange", vis));
+  }, [user]);
+  const routeKey = route.view + ":" + (route.id || "");
+  useEffect(() => {
+    const t = setTimeout(retryAuto, 1500);
+    return () => clearTimeout(t);
+  }, [routeKey]);
   actions.createPage = createPage;
   actions.updatePage = updatePage;
   actions.theme = theme;
@@ -209,12 +251,18 @@ export default function App() {
         <GraphView ctx={ctx} />
       </Suspense>
     );
+  else if (route.view === "inbox")
+    main = (
+      <Suspense fallback={<div className="loading">載入中…</div>}>
+        <InboxView ctx={ctx} />
+      </Suspense>
+    );
   else if (route.view === "settings")
     main = <SettingsView ctx={ctx} themePref={themePref} setTheme={setTheme} sync={sync} />;
   else main = <HomeView ctx={ctx} />;
 
   const crumbs = page ? breadcrumb(page, byId) : [];
-  const fullBleed = route.view === "graph" || page?.type === "board";
+  const fullBleed = route.view === "graph" || page?.type === "board" || page?.type === "mindmap";
 
   return (
     <div className={"app" + (sideOpen ? " side-open" : "")}>
@@ -222,8 +270,9 @@ export default function App() {
       <div className="scrim" onClick={() => setSideOpen(false)} />
       <main className="main">
         <header className="topbar">
-          <button className="ibtn" title="側邊欄 (Ctrl+\)" onClick={() => setSideOpen((v) => !v)}>
+          <button className="ibtn menu-btn" title="側邊欄 (Ctrl+\)" onClick={() => setSideOpen((v) => !v)}>
             <Icon name="menu" />
+            {inbox.items.length > 0 && <span className="dot-badge" />}
           </button>
           <nav className="crumbs">
             {route.view === "p" &&
@@ -239,6 +288,7 @@ export default function App() {
             {route.view === "trash" && <span className="crumb">垃圾桶</span>}
             {route.view === "settings" && <span className="crumb">設定</span>}
             {route.view === "graph" && <span className="crumb">🕸️ 關聯圖</span>}
+            {route.view === "inbox" && <span className="crumb">🤖 AI 建議</span>}
           </nav>
           <SyncDot sync={sync} />
           {page && (
@@ -266,7 +316,18 @@ export default function App() {
           <div className="banner">本機試用模式：資料只存在這台裝置。設定好 Firebase 後就會改成雲端同步。</div>
         )}
         <div className="content-row">
-          <div className={"content" + (fullBleed ? " bleed" : "")}>{main}</div>
+          <div className={"content" + (fullBleed ? " bleed" : "")}>{main}
+          {inbox.autoNote && (
+            <div className="toast" role="status">
+              🤖 AI 自動更新了 {inbox.autoNote.titles.map((t) => `「${t}」`).join("、")}
+              <a href="#/inbox" onClick={clearAutoNote}>
+                查看
+              </a>
+              <button className="ibtn xs" title="關閉" onClick={clearAutoNote}>
+                ✕
+              </button>
+            </div>
+          )}</div>
           {page && blOpen && <BacklinksPanel page={page} ctx={ctx} onClose={() => setBlOpen(false)} />}
         </div>
       </main>
@@ -279,6 +340,17 @@ function breadcrumb(page, byId) {
   const out = [];
   for (let q = page, i = 0; q && i < 50; q = byId[q.parentId], i++) out.unshift(q);
   return out;
+}
+
+function InboxRow({ route }) {
+  const inbox = useInbox();
+  const n = inbox.items.length;
+  return (
+    <a className={"srow" + (route.view === "inbox" ? " on" : "")} href="#/inbox">
+      <Icon name="inbox" /> AI 建議
+      {n > 0 && <span className="count-badge">{n}</span>}
+    </a>
+  );
 }
 
 /* ---------------- 側邊欄 ---------------- */
@@ -304,6 +376,7 @@ function Sidebar({ ctx, route, sync, onSearch, onClose }) {
         <a className={"srow" + (route.view === "graph" ? " on" : "")} href="#/graph">
           <Icon name="graph" /> 關聯圖
         </a>
+        <InboxRow route={route} />
       </div>
       <div className="side-scroll">
         {favs.length > 0 && (
@@ -320,6 +393,9 @@ function Sidebar({ ctx, route, sync, onSearch, onClose }) {
         <div className="sec">
           頁面
           <span className="sec-actions">
+            <button className="ibtn xs" title="新增心智圖" onClick={() => createPage({ type: "mindmap" })}>
+              <Icon name="mind" />
+            </button>
             <button className="ibtn xs" title="新增白板" onClick={() => createPage({ type: "board" })}>
               <Icon name="board" />
             </button>
@@ -410,6 +486,11 @@ function Tree({ parentId, depth, ctx, route }) {
           <a className="tlink" href={"#/p/" + p.id}>
             <span className="pi">{iconOf(p)}</span>
             <span className="pt">{titleOf(p)}</span>
+            {(p.aiSync || (p.aiAuto && autoScope(p)?.id === p.id)) && (
+              <span className="ai-tag" title={p.aiAuto && autoScope(p) ? "同步給 AI，而且 AI 可以自動更新" : "同步給 AI"}>
+                {p.aiAuto && autoScope(p) ? "AI 自動" : "AI"}
+              </span>
+            )}
           </a>
           <button className="ibtn xs hov" title="新增子頁面" onClick={() => createPage({ parentId: p.id })}>
             <Icon name="plus" />
@@ -426,13 +507,21 @@ function PageView({ page, ctx }) {
   const { updatePage, kids, touch, theme, pages, isGone } = ctx;
   const sub = kids(page.id);
   const backlinks = pages.filter((p) => p.id !== page.id && (p.links || []).includes(page.id) && !isGone(p));
-  const lastTouch = useRef(0);
-  const onTextChange = () => {
-    if (now() - lastTouch.current > 30_000) {
-      lastTouch.current = now();
-      touch(page.id);
-    }
-  };
+  const onTextChange = () => touchPage(page.id);
+
+  if (page.type === "mindmap") {
+    return (
+      <div className="board-page">
+        <div className="board-title">
+          <IconPicker page={page} ctx={ctx} small />
+          <TitleInput page={page} ctx={ctx} small />
+        </div>
+        <Suspense fallback={<div className="loading">載入心智圖中…</div>}>
+          <MindMap page={page} theme={theme} />
+        </Suspense>
+      </div>
+    );
+  }
 
   if (page.type === "board") {
     return (
@@ -505,7 +594,7 @@ function TitleInput({ page, ctx, small }) {
     ref,
     className: small ? "title-sm" : "title",
     value: v,
-    placeholder: page.type === "board" ? "未命名白板" : "未命名",
+    placeholder: page.type === "board" ? "未命名白板" : page.type === "mindmap" ? "未命名心智圖（也就是中心主題）" : "未命名",
     onFocus: () => (editing.current = true),
     onBlur: () => {
       editing.current = false;
@@ -568,6 +657,7 @@ function IconPicker({ page, ctx, small }) {
 function PageMenu({ page, ctx }) {
   const [open, setOpen] = useState(false);
   const [moving, setMoving] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const { updatePage, createPage } = ctx;
   const close = () => setOpen(false);
   return (
@@ -582,7 +672,7 @@ function PageMenu({ page, ctx }) {
         <>
           <div className="pop-scrim" onClick={close} />
           <div className="pop menu">
-            {page.type !== "board" && (
+            {(page.type || "doc") === "doc" && (
               <>
                 <label className="mrow">
                   <span>全寬版面</span>
@@ -604,6 +694,11 @@ function PageMenu({ page, ctx }) {
             <button className="mrow" onClick={() => (close(), setMoving(true))}>
               移動到…
             </button>
+            <button className="mrow" onClick={() => (close(), setExporting(true))}>
+              複製給 AI…
+            </button>
+            <AiSyncRow page={page} ctx={ctx} />
+            <AiAutoRow page={page} ctx={ctx} />
             <hr />
             <button
               className="mrow danger"
@@ -620,7 +715,157 @@ function PageMenu({ page, ctx }) {
         </>
       )}
       {moving && <MoveDialog page={page} ctx={ctx} onClose={() => setMoving(false)} />}
+      {exporting && <AiExportDialog page={page} ctx={ctx} onClose={() => setExporting(false)} />}
     </div>
+  );
+}
+
+// 把這一頁（和子頁面）整理成 Markdown，貼給 Claude、Codex 等 AI
+function AiExportDialog({ page, ctx, onClose }) {
+  const [withChildren, setWithChildren] = useState(true);
+  const [withLinked, setWithLinked] = useState(false);
+  const [md, setMd] = useState("");
+  const [msg, setMsg] = useState("");
+  const hasKids = ctx.kids(page.id).length > 0;
+  const hasLinks = (page.links || []).length > 0;
+  useEffect(() => {
+    let alive = true;
+    setMd("");
+    pageToMarkdown(page, { byId: ctx.byId, kids: ctx.kids, withChildren, withLinked }).then((t) => alive && setMd(t));
+    return () => {
+      alive = false;
+    };
+  }, [page.id, withChildren, withLinked]);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(md);
+      setMsg("已複製，可以直接貼給 Claude 或 Codex。");
+    } catch {
+      setMsg("瀏覽器不允許自動複製，請在下方文字框全選後手動複製。");
+    }
+  };
+  const [zipping, setZipping] = useState(false);
+  const downloadZip = async () => {
+    setZipping(true);
+    setMsg("打包中…（白板會轉成圖片，可能要幾秒）");
+    try {
+      const { blob, name, images } = await pageToZip(page, { byId: ctx.byId, kids: ctx.kids, withChildren, withLinked });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      setMsg(`已下載（含 ${images} 張圖片）。解壓縮後：給 Claude 就把 .md 和圖片一起拖進對話；給 Codex 就把整個資料夾放進專案的 docs/。`);
+    } catch (e) {
+      setMsg("打包失敗：" + e.message);
+    } finally {
+      setZipping(false);
+    }
+  };
+  const download = () => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
+    a.download = (titleOf(page).replace(/[\\/:*?"<>|]/g, "_") || "筆記") + ".md";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    setMsg("已下載。給 Codex 用的話，可以放進專案資料夾（例如 docs/），它每次都會讀到。");
+  };
+  return (
+    <Modal onClose={onClose} title={`把「${titleOf(page)}」複製給 AI`}>
+      <div className="ai-opts">
+        {hasKids && (
+          <label className="ck">
+            <input type="checkbox" checked={withChildren} onChange={(e) => setWithChildren(e.target.checked)} />
+            包含子頁面
+          </label>
+        )}
+        {hasLinks && (
+          <label className="ck">
+            <input type="checkbox" checked={withLinked} onChange={(e) => setWithLinked(e.target.checked)} />
+            附上這頁連到的頁面
+          </label>
+        )}
+        <span className="muted sm">{md ? `${md.length.toLocaleString()} 字元` : "整理中…"}</span>
+      </div>
+      <textarea className="ai-md" readOnly value={md} onFocus={(e) => e.target.select()} />
+      <div className="row">
+        <button className="btn primary" disabled={!md} onClick={copy}>
+          複製
+        </button>
+        <button className="btn" disabled={!md} onClick={download}>
+          下載 .md
+        </button>
+        <button className="btn" disabled={!md || zipping} onClick={downloadZip} title="文字＋筆記裡的圖片＋白板截圖，打包成一個壓縮檔">
+          下載（含圖片）
+        </button>
+      </div>
+      {msg && <p className="ok sm">{msg}</p>}
+      <p className="muted sm">只會交出你選的這幾頁，AI 讀不到其他筆記。白板會轉成流程圖文字；要附上圖片和白板截圖，請用「下載（含圖片）」。</p>
+    </Modal>
+  );
+}
+
+function AiSyncRow({ page, ctx }) {
+  const anc = ai.syncedAncestor(page, ctx.byId);
+  if (anc)
+    return (
+      <label className="mrow" title={`這一頁包含在「${titleOf(anc)}」的同步裡；關掉就不會給 AI 看到（連同它的子頁面）`}>
+        <span>
+          同步給 AI <span className="muted sm">（跟著「{titleOf(anc)}」）</span>
+        </span>
+        <Toggle on={!page.aiExclude} onChange={(v) => ctx.updatePage(page.id, v ? { aiExclude: false } : { aiExclude: true, aiAuto: false })} />
+      </label>
+    );
+  return (
+    <label className="mrow" title="自動整理這一頁和子頁面，放進你私人的 GitHub AI 資料夾，讓 Claude、Codex 直接讀">
+      <span>
+        同步給 AI
+        {!ai.isConfigured() && <span className="muted sm">（要先到設定填鑰匙）</span>}
+      </span>
+      <Toggle on={!!page.aiSync} onChange={(v) => ctx.updatePage(page.id, v ? { aiSync: true } : { aiSync: false, aiAuto: false })} />
+    </label>
+  );
+}
+
+// 讓 AI 自動更新：AI 對這一頁（和子頁面）的新增、補充、修改直接套用，不用按匯入
+function AiAutoRow({ page, ctx }) {
+  const scope = autoScope(page);
+  if (scope && scope.id !== page.id)
+    return (
+      <label className="mrow" title={`跟著「${titleOf(scope)}」：AI 對這一頁的新增、補充、修改會自動套用`}>
+        <span>
+          讓 AI 自動更新 <span className="muted sm">（跟著「{titleOf(scope)}」）</span>
+        </span>
+        <Toggle on={true} onChange={() => alert(`要關掉的話，請到「${titleOf(scope)}」的選單關閉。`)} />
+      </label>
+    );
+  const turn = (v) => {
+    if (
+      v &&
+      !confirm(
+        "打開後，AI 對這一頁和底下子頁面提出的「新增頁面、加在後面、只改某幾段」會自動套用，不用你按匯入。\n\n" +
+          "・整頁改寫、找不到原文的修改，還是會等你確認\n" +
+          "・你正開著這一頁時先不動，等你離開再套用\n" +
+          "・每次自動修改都記在「AI 建議 → 最近處理」，可以復原\n\n要打開嗎？",
+      )
+    )
+      return;
+    if (!v) return ctx.updatePage(page.id, { aiAuto: false });
+    // AI 要看得到才能改：一起打開「同步給 AI」
+    const patch = { aiAuto: true };
+    if (page.aiExclude) patch.aiExclude = false;
+    if (!ai.syncedAncestor(page, ctx.byId)) patch.aiSync = true;
+    ctx.updatePage(page.id, patch);
+  };
+  const on = !!page.aiAuto && !!scope;
+  return (
+    <label className="mrow" title="AI 的新增、補充、修改直接套用，不用你按匯入（整頁改寫除外）">
+      <span>
+        讓 AI 自動更新
+        {!on && !isSynced(page) && <span className="muted sm">（會一起打開同步給 AI）</span>}
+      </span>
+      <Toggle on={on} onChange={turn} />
+    </label>
   );
 }
 
@@ -632,7 +877,7 @@ function MoveDialog({ page, ctx, onClose }) {
     return false;
   };
   const targets = pages
-    .filter((p) => p.type !== "board" && !isGone(p) && !isDesc(p.id))
+    .filter((p) => (p.type || "doc") === "doc" && !isGone(p) && !isDesc(p.id))
     .filter((p) => titleOf(p).toLowerCase().includes(q.toLowerCase()))
     .sort((a, b) => titleOf(a).localeCompare(titleOf(b)));
   const move = (parentId) => {
@@ -676,6 +921,12 @@ function HomeView({ ctx }) {
         </button>
         <button className="qcard" onClick={() => createPage({ type: "board" })}>
           <span>🖼️</span>新白板
+        </button>
+        <button className="qcard" onClick={() => createPage({ type: "mindmap" })} title="發散思考用：Tab 長出子分支、Enter 長出同層">
+          <span>🧠</span>心智圖
+        </button>
+        <button className="qcard" onClick={() => createPage({ blocks: planTemplate() })} title="預留目標、不做的事、已決定、待決定、變更紀錄等欄位">
+          <span>📋</span>專案規劃
         </button>
       </div>
       <h2 className="h2">最近編輯</h2>
@@ -909,6 +1160,8 @@ function GeneralSettings({ ctx, themePref, setTheme, sync }) {
         </section>
       )}
 
+      <AiFolderSettings ctx={ctx} />
+
       <OldScheduleData setMsg={setMsg} />
 
       <section className="card">
@@ -948,6 +1201,98 @@ function GeneralSettings({ ctx, themePref, setTheme, sync }) {
       </section>
       {msg && <p className="ok">{msg}</p>}
     </div>
+  );
+}
+
+// AI 資料夾設定：GitHub 儲存庫與鑰匙（鑰匙只存在這台裝置）
+function AiFolderSettings({ ctx }) {
+  const cfg = ai.getConfig();
+  const [repo, setRepo] = useState(cfg.repo);
+  const [token, setToken] = useState("");
+  const [has, setHas] = useState(!!cfg.token);
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [st, setSt] = useState({});
+  useEffect(() => ai.onAiStatus(setSt), []);
+  const roots = ai.syncedRoots(ctx.pages, ctx.byId);
+  const save = async () => {
+    setBusy(true);
+    setMsg("測試連線中…");
+    const prev = ai.getConfig();
+    ai.setConfig({ repo, ...(token ? { token } : {}) });
+    try {
+      const r = await ai.testConnection();
+      setHas(true);
+      setToken("");
+      setMsg("連線成功，已儲存。" + (r.warn ? " " + r.warn : ""));
+    } catch (e) {
+      ai.setConfig(prev);
+      setMsg("連線失敗：" + e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const syncAll = async () => {
+    setBusy(true);
+    try {
+      const r = await ai.syncNow({ pages: ctx.pages, byId: ctx.byId, kids: ctx.kids }, { onStatus: (t) => t && setMsg(t) });
+      setMsg(r.changed ? `同步完成，更新了 ${r.changed} 個檔案。` : "已經是最新的，不需要更新。");
+    } catch (e) {
+      setMsg("同步失敗：" + e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="card">
+      <h3>AI 資料夾（讓 Claude、Codex 讀你的規劃）</h3>
+      <p className="muted sm">
+        在頁面右上角「⋯」打開「同步給 AI」，那一頁和子頁面會自動整理成文字和圖片，放進你私人的 GitHub 儲存庫。沒有打開的頁面不會出去。
+      </p>
+      <div className="form-row">
+        <label>儲存庫</label>
+        <input className="field" value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="帳號/儲存庫名稱" />
+      </div>
+      <div className="form-row">
+        <label>鑰匙</label>
+        <input
+          className="field"
+          type="password"
+          autoComplete="off"
+          value={token}
+          onChange={(e) => setToken(e.target.value)}
+          placeholder={has ? "已設定（要換新鑰匙才需要再貼）" : "貼上 github_pat_ 開頭的鑰匙"}
+        />
+      </div>
+      <p className="muted sm">鑰匙只存在這台裝置的瀏覽器裡，不會上傳到雲端。每台想自動同步的裝置都要各貼一次；只要有一台會開著，就夠用了。</p>
+      <div className="row">
+        <button className="btn primary" disabled={busy || (!token && !has)} onClick={save}>
+          儲存並測試連線
+        </button>
+        <button className="btn" disabled={busy || !has} onClick={syncAll}>
+          立即同步
+        </button>
+        {has && (
+          <button
+            className="btn ghost"
+            disabled={busy}
+            onClick={() => {
+              ai.setConfig({ token: "" });
+              setHas(false);
+              setMsg("已從這台裝置移除鑰匙。");
+            }}
+          >
+            移除這台裝置的鑰匙
+          </button>
+        )}
+      </div>
+      <p className="muted sm">
+        目前同步 {roots.length} 份規劃{roots.length ? "：" + roots.map((r) => titleOf(r)).join("、") : ""}。
+        {st.at ? ` 上次同步：${new Date(st.at).toLocaleString("zh-TW")}。` : ""}
+        {st.error ? ` 最近一次失敗：${st.error}` : ""}
+      </p>
+      {msg && <p className="ok sm">{msg}</p>}
+    </section>
   );
 }
 
@@ -1150,6 +1495,7 @@ function Login() {
 
 const PATHS = {
   menu: "M3 6h18M3 12h18M3 18h18",
+  inbox: "M4 13h4.5l1.5 3h4l1.5-3H20M4 13l2.5-7h11L20 13v6H4z",
   left: "M15 18l-6-6 6-6M20 18l-6-6 6-6",
   search: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM21 21l-4.3-4.3",
   home: "M3 11l9-8 9 8M5 10v10h14V10",
@@ -1160,6 +1506,7 @@ const PATHS = {
   gear: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z",
   chev: "M9 6l6 6-6 6",
   user: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0",
+  mind: "M10 12a2 2 0 1 0 4 0a2 2 0 1 0-4 0M14 12h3M17 6h3M17 18h3M17 6v12M10 12H7M7 7v10M7 7H4M7 17H4",
   link: "M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1",
   graph: "M4 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0M16 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0M10 18a2 2 0 1 0 4 0a2 2 0 1 0-4 0M8 6.3l8 .5M7 8l4 8M17 9l-4 7",
   more: "M5 12h.01M12 12h.01M19 12h.01",

@@ -50,6 +50,19 @@ function boardLines(body, byId) {
 }
 
 export function linesOf(page, data, byId) {
-  return page?.type === "board" ? boardLines(data?.body, byId) : blockLines(data?.body, byId);
+  if (page?.type === "board") return boardLines(data?.body, byId);
+  if (page?.type === "mindmap") return mindLines(data?.body);
+  return blockLines(data?.body, byId);
 }
 
+
+function mindLines(body) {
+  let m = null;
+  try {
+    m = JSON.parse(body || "null");
+  } catch {}
+  const out = [];
+  const walk = (n) => (n.children || []).forEach((c) => (c.text && out.push([{ text: c.text }]), walk(c)));
+  if (m?.root) walk(m.root);
+  return out;
+}

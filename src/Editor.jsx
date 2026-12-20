@@ -1,28 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  BlockNoteSchema,
   combineByGroup,
-  defaultBlockSpecs,
-  defaultInlineContentSpecs,
   filterSuggestionItems,
   insertOrUpdateBlockForSlashMenu,
 } from "@blocknote/core";
 import * as locales from "@blocknote/core/locales";
 import { useCreateBlockNote, SuggestionMenuController, getDefaultReactSlashMenuItems } from "@blocknote/react";
 import { BlockNoteView } from "@blocknote/mantine";
-import { withMultiColumn, multiColumnDropCursor, getMultiColumnSlashMenuItems } from "@blocknote/xl-multi-column";
+import { multiColumnDropCursor, getMultiColumnSlashMenuItems } from "@blocknote/xl-multi-column";
 import "@blocknote/core/fonts/inter.css";
 import "@blocknote/mantine/style.css";
 import { store, CLIENT_ID, uploadImage, resolveFile } from "./store.js";
-import { PageLink, BoardEmbed, HtmlEmbed } from "./Blocks.jsx";
 import { actions, getPage, getPages, linkedIds, titleOf, iconOf } from "./registry.js";
 
-const schema = withMultiColumn(
-  BlockNoteSchema.create({
-    blockSpecs: { ...defaultBlockSpecs, boardEmbed: BoardEmbed(), htmlEmbed: HtmlEmbed() },
-    inlineContentSpecs: { ...defaultInlineContentSpecs, pageLink: PageLink },
-  }),
-);
+import { schema } from "./schema.js";
 
 const embedItems = (editor) => [
   {
