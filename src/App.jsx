@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   store,
   CHANNEL,
@@ -14,14 +14,46 @@ import {
 import Editor from "./Editor.jsx";
 import { setPageIndex, actions, touchPage } from "./registry.js";
 import { BacklinksPanel } from "./Links.jsx";
+import { HistoryPanel, usePageHistory } from "./History.jsx";
+import { VersionsPanel } from "./Versions.jsx";
 import { pageToMarkdown, pageToZip, planTemplate } from "./md.js";
 import * as ai from "./aisync.js";
 import { useInbox, refreshInbox, clearAutoNote, autoScope, retryAuto, isSynced } from "./inbox.js";
+import { newVer } from "./merge.js";
+import { reloadOnce } from "./reload.js";
 
-const Board = lazy(() => import("./Board.jsx"));
-const MindMap = lazy(() => import("./MindMap.jsx"));
-const InboxView = lazy(() => import("./Inbox.jsx"));
-const GraphView = lazy(() => import("./Links.jsx").then((m) => ({ default: m.GraphView })));
+// 某個部分出錯時只顯示提示，不要整個畫面變白
+class ErrorBoundary extends Component {
+  constructor(p) {
+    super(p);
+    this.state = { err: null };
+  }
+  static getDerivedStateFromError(err) {
+    return { err };
+  }
+  componentDidUpdate(prev) {
+    if (prev.resetKey !== this.props.resetKey && this.state.err) this.setState({ err: null });
+  }
+  render() {
+    if (!this.state.err) return this.props.children;
+    return (
+      <div className="empty">
+        <p>這個畫面載入失敗了（可能是網站剛更新）。</p>
+        <button className="btn" onClick={() => location.reload()}>
+          重新整理
+        </button>
+        <p className="muted sm">{String(this.state.err?.message || this.state.err).slice(0, 200)}</p>
+      </div>
+    );
+  }
+}
+
+// 載入失敗（多半是網站剛更新）→ 自動重新整理一次
+const lazyRetry = (f) => lazy(() => f().catch((e) => (reloadOnce() ? new Promise(() => {}) : Promise.reject(e))));
+const Board = lazyRetry(() => import("./Board.jsx"));
+const MindMap = lazyRetry(() => import("./MindMap.jsx"));
+const InboxView = lazyRetry(() => import("./Inbox.jsx"));
+const GraphView = lazyRetry(() => import("./Links.jsx").then((m) => ({ default: m.GraphView })));
 
 const EMOJIS = "📝 📒 📓 📔 📕 📗 📘 📙 📚 📄 📋 📌 📎 🗂️ 🗓️ 📅 ⏰ ✅ ☑️ ⭐ 💡 🔖 🏷️ 🧠 💬 🎯 🚀 🛠️ 🔧 ⚙️ 💻 🖥️ 📱 🎨 🖌️ ✏️ 🖍️ 📷 🎬 🎵 🍀 🌱 🌸 🔥 💧 ☀️ 🌙 ❤️ 🧡 💛 💚 💙 💜 🖤 🏠 ✈️ 🍳 ☕ 🐱 🐶".split(" ");
 
@@ -92,8 +124,19 @@ export default function App() {
       return false;
     }
   });
+  const [histOpen, setHistOpenRaw] = useState(false);
+  const [verOpen, setVerOpenRaw] = useState(false);
+  const setHistOpen = (v) => {
+    setHistOpenRaw(v);
+    if (v) (setBlOpen(false), setVerOpenRaw(false));
+  };
+  const setVerOpen = (v) => {
+    setVerOpenRaw(v);
+    if (v) (setBlOpen(false), setHistOpenRaw(false));
+  };
   const setBlOpen = (v) => {
     setBlOpenRaw(v);
+    if (v) (setHistOpenRaw(false), setVerOpenRaw(false));
     try {
       localStorage.setItem("notes-rpanel", v ? "1" : "0");
     } catch {}
@@ -168,7 +211,14 @@ export default function App() {
       favorite: false,
       fullWidth: type !== "doc",
     };
-    if (blocks) store.putContent(p.id, { body: JSON.stringify(blocks), clientId: "template", savedAt: now() }).catch(() => {});
+    // 建立時就寫入內容：之後離線打開也知道「這頁本來就是空的」，不會跟「還沒讀到」搞混
+    const nid = () => uid16();
+    const body = blocks
+      ? JSON.stringify(blocks)
+      : type === "mindmap"
+        ? JSON.stringify({ root: { id: "root", text: "", children: ["想法 1", "想法 2", "想法 3"].map((t) => ({ id: nid(), text: t, children: [] })) } })
+        : "";
+    store.putContent(p.id, { body, clientId: "template", savedAt: now(), ver: newVer(), base: null }).catch(() => {});
     store.putPage(p).catch(() => {});
     if (parentId) setExpanded(parentId, true);
     if (open) go("p/" + p.id);
@@ -178,6 +228,9 @@ export default function App() {
   useEffect(() => setPageIndex(pages), [pages]);
   // AI 資料夾：標記的頁面有改動時，過一會兒自動同步到 GitHub（只有設定了鑰匙的裝置會做）
   const aiSig = useRef(null);
+  const aiTimer = useRef(null);
+  const pagesRef = useRef(pages);
+  pagesRef.current = pages;
   useEffect(() => {
     if (!pages || !ai.isConfigured()) return;
     const byIdNow = Object.fromEntries(pages.map((p) => [p.id, p]));
@@ -185,12 +238,20 @@ export default function App() {
     const kidsSig = (pid) => kidsNow(pid).filter((c) => !c.aiExclude);
     const roots = ai.syncedRoots(pages, byIdNow);
     const sig = roots.map((r) => r.id).join(",") + "#" + ai.signature(roots, kidsSig, byIdNow);
+    // 只有同步範圍內的內容有變才重新計時；改了別的頁面不會把已經排好的同步取消
     if (sig === aiSig.current) return;
     const first = aiSig.current === null;
     aiSig.current = sig;
-    const t = setTimeout(() => ai.syncNow({ pages, byId: byIdNow, kids: kidsNow }).catch(() => {}), first ? 5000 : 15000);
-    return () => clearTimeout(t);
+    clearTimeout(aiTimer.current);
+    aiTimer.current = setTimeout(() => {
+      aiTimer.current = null;
+      const ps = pagesRef.current; // 用同步當下最新的頁面資料
+      const b = Object.fromEntries(ps.map((p) => [p.id, p]));
+      const k = (pid) => ps.filter((p) => (p.parentId || null) === pid && !p.trashed).sort(byOrder);
+      ai.syncNow({ pages: ps, byId: b, kids: k }).catch(() => {});
+    }, first ? 5000 : 15000);
   }, [pages]);
+  useEffect(() => () => clearTimeout(aiTimer.current), []);
   // AI 建議收件匣：開啟後、回到畫面時、每 10 分鐘看一次 GitHub 有沒有新建議
   const inbox = useInbox();
   useEffect(() => {
@@ -239,7 +300,7 @@ export default function App() {
   if (pages === null) return <Splash text={sync.error ? "讀取失敗：" + sync.error : "讀取筆記中…"} />;
 
   const page = route.view === "p" ? byId[route.id] : null;
-  const ctx = { pages, byId, kids, isGone, createPage, updatePage, touch, expandedSet, setExpanded, user, theme, blOpen, setBlOpen };
+  const ctx = { pages, byId, kids, isGone, createPage, updatePage, touch, expandedSet, setExpanded, user, theme, blOpen, setBlOpen, histOpen, setHistOpen, verOpen, setVerOpen };
 
   let main;
   if (route.view === "p") {
@@ -316,19 +377,28 @@ export default function App() {
           <div className="banner">本機試用模式：資料只存在這台裝置。設定好 Firebase 後就會改成雲端同步。</div>
         )}
         <div className="content-row">
-          <div className={"content" + (fullBleed ? " bleed" : "")}>{main}
+          <div className={"content" + (fullBleed ? " bleed" : "")}><ErrorBoundary resetKey={location.hash}>{main}</ErrorBoundary>
           {inbox.autoNote && (
             <div className="toast" role="status">
-              🤖 AI 自動更新了 {inbox.autoNote.titles.map((t) => `「${t}」`).join("、")}
-              <a href="#/inbox" onClick={clearAutoNote}>
-                查看
-              </a>
+              <span>
+                🤖 AI 自動更新了{" "}
+                {inbox.autoNote.pages.map((p, i) => (
+                  <span key={p.id}>
+                    {i > 0 && "、"}
+                    <a href={"#/p/" + p.id} onClick={() => (clearAutoNote(), setHistOpen(true))}>
+                      「{p.title}」
+                    </a>
+                  </span>
+                ))}
+              </span>
               <button className="ibtn xs" title="關閉" onClick={clearAutoNote}>
                 ✕
               </button>
             </div>
           )}</div>
           {page && blOpen && <BacklinksPanel page={page} ctx={ctx} onClose={() => setBlOpen(false)} />}
+          {page && histOpen && <HistoryPanel page={page} onClose={() => setHistOpen(false)} />}
+          {page && verOpen && <VersionsPanel page={page} onClose={() => setVerOpen(false)} />}
         </div>
       </main>
       {searchOpen && <SearchDialog ctx={ctx} onClose={() => setSearchOpen(false)} />}
@@ -503,11 +573,35 @@ function Tree({ parentId, depth, ctx, route }) {
 }
 
 /* ---------------- 頁面 ---------------- */
+// 兩台裝置同時改到同一處時的提示
+function ConflictBanner({ page, ctx }) {
+  const [show, setShow] = useState(false);
+  useEffect(() => {
+    setShow(false);
+    const on = (e) => e.detail === page.id && setShow(true);
+    window.addEventListener("page-conflict", on);
+    return () => window.removeEventListener("page-conflict", on);
+  }, [page.id]);
+  if (!show) return null;
+  return (
+    <div className="conflict-banner" role="status">
+      <span>另一台裝置也改了這一頁。不同的地方已經合併；同一處兩邊都改的，畫面保留這台的內容，另一台的版本已存到版本紀錄。</span>
+      <button className="btn sm" onClick={() => (ctx.setVerOpen(true), setShow(false))}>
+        看版本紀錄
+      </button>
+      <button className="ibtn xs" title="關閉" onClick={() => setShow(false)}>
+        ✕
+      </button>
+    </div>
+  );
+}
+
 function PageView({ page, ctx }) {
   const { updatePage, kids, touch, theme, pages, isGone } = ctx;
   const sub = kids(page.id);
   const backlinks = pages.filter((p) => p.id !== page.id && (p.links || []).includes(page.id) && !isGone(p));
   const onTextChange = () => touchPage(page.id);
+  const history = usePageHistory(page.id);
 
   if (page.type === "mindmap") {
     return (
@@ -519,6 +613,7 @@ function PageView({ page, ctx }) {
         <Suspense fallback={<div className="loading">載入心智圖中…</div>}>
           <MindMap page={page} theme={theme} />
         </Suspense>
+        <ConflictBanner page={page} ctx={ctx} />
       </div>
     );
   }
@@ -533,6 +628,7 @@ function PageView({ page, ctx }) {
         <Suspense fallback={<div className="loading">載入白板中…</div>}>
           <Board pageId={page.id} theme={theme} />
         </Suspense>
+        <ConflictBanner page={page} ctx={ctx} />
       </div>
     );
   }
@@ -543,10 +639,18 @@ function PageView({ page, ctx }) {
         <IconPicker page={page} ctx={ctx} />
         <TitleInput page={page} ctx={ctx} />
       </div>
+      <ConflictBanner page={page} ctx={ctx} />
       <Editor pageId={page.id} theme={theme} onTextChange={onTextChange} />
-      <button className={"bl-chip" + (ctx.blOpen ? " on" : "")} onClick={() => ctx.setBlOpen(!ctx.blOpen)} title="顯示反向連結">
-        {backlinks.length} 個反向連結
-      </button>
+      <div className="page-chips">
+        {history.length > 0 && (
+          <button className={"bl-chip" + (ctx.histOpen ? " on" : "")} onClick={() => ctx.setHistOpen(!ctx.histOpen)} title="這一頁的 AI 修改紀錄">
+            🤖 AI 修改 {history.length} 次
+          </button>
+        )}
+        <button className={"bl-chip" + (ctx.blOpen ? " on" : "")} onClick={() => ctx.setBlOpen(!ctx.blOpen)} title="顯示反向連結">
+          {backlinks.length} 個反向連結
+        </button>
+      </div>
       <div className="subpages">
         {sub.length > 0 && <div className="sub-label">子頁面</div>}
         {sub.map((p) => (
@@ -696,6 +800,12 @@ function PageMenu({ page, ctx }) {
             </button>
             <button className="mrow" onClick={() => (close(), setExporting(true))}>
               複製給 AI…
+            </button>
+            <button className="mrow" onClick={() => (close(), ctx.setVerOpen(true))}>
+              版本紀錄
+            </button>
+            <button className="mrow" onClick={() => (close(), ctx.setHistOpen(true))}>
+              AI 修改紀錄
             </button>
             <AiSyncRow page={page} ctx={ctx} />
             <AiAutoRow page={page} ctx={ctx} />
@@ -985,9 +1095,13 @@ function TrashView({ ctx }) {
     const ids = [...new Set(list.flatMap((p) => [p.id, ...descendants(p.id)]))];
     const extra = ids.length - list.length;
     const what = list.length === 1 ? `「${titleOf(list[0])}」` : `${list.length} 個頁面`;
-    if (!confirm(`永久刪除${what}${extra > 0 ? `（連同底下 ${extra} 個子頁面）` : ""}？刪除後無法復原。`)) return;
+    const aiNote = ai.isConfigured()
+      ? "\n\n如果這些頁面曾經同步給 AI：下次同步時會從 AI 資料夾拿掉，但 GitHub 的修改歷史裡還找得到。要連歷史一起清掉，需要另外處理（可以請 Claude 幫忙）。"
+      : "";
+    if (!confirm(`永久刪除${what}${extra > 0 ? `（連同底下 ${extra} 個子頁面）` : ""}？\n\n頁面裡的圖片、版本紀錄、AI 修改紀錄也會一起刪掉，刪除後無法復原。${aiNote}`)) return;
     setBusy("刪除中…");
-    for (const id of ids) await store.removePage(id).catch(() => {});
+    const { purgePages } = await import("./purge.js");
+    await purgePages(ids, (i, t) => setBusy(`刪除中…（${i}/${t}）`));
     setSel(new Set());
     setBusy("");
   };
@@ -1049,6 +1163,63 @@ function SettingsView({ tab, theme, ...props }) {
     <div className="settings-wrap">
       <GeneralSettings {...props} />
     </div>
+  );
+}
+
+// 登出：可以選擇一起清掉這台裝置上的資料（在公司或別人的電腦上用過時）
+function LogoutButton() {
+  const [open, setOpen] = useState(false);
+  const [clear, setClear] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const pending = pendingWrites();
+  const go = async () => {
+    setBusy(true);
+    try {
+      window.dispatchEvent(new Event("flush-now"));
+      await store.signOut({ clear });
+    } finally {
+      if (clear) location.reload();
+      setBusy(false);
+      setOpen(false);
+    }
+  };
+  return (
+    <>
+      <button className="btn" onClick={() => (setClear(false), setOpen(true))}>
+        登出
+      </button>
+      {open && (
+        <div className="modal-scrim" onClick={() => !busy && setOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-title">登出</div>
+            <div style={{ padding: "0 8px 8px" }}>
+              <label className="ck" style={{ alignItems: "flex-start" }}>
+                <input type="checkbox" checked={clear} disabled={pending > 0} onChange={(e) => setClear(e.target.checked)} style={{ marginTop: 4 }} />
+                <span>
+                  同時清除這台裝置上的資料
+                  <span className="muted sm" style={{ display: "block" }}>
+                    包括筆記的離線副本、GitHub 鑰匙和這台裝置的設定。在公司或別人的電腦上用過時建議勾選；你的筆記都還在雲端，下次登入會重新下載。
+                  </span>
+                </span>
+              </label>
+              {pending > 0 && (
+                <p className="warn-text" style={{ marginTop: 8 }}>
+                  還有 {pending} 筆修改沒有傳到雲端（可能沒有網路），現在清除會弄丟它們。請等同步完成再清除。
+                </p>
+              )}
+            </div>
+            <div className="row-end" style={{ padding: "0 8px 6px" }}>
+              <button className="btn sm ghost" disabled={busy} onClick={() => setOpen(false)}>
+                取消
+              </button>
+              <button className="btn sm primary" disabled={busy} onClick={go}>
+                {busy ? "登出中…" : clear ? "清除並登出" : "登出"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -1114,9 +1285,7 @@ function GeneralSettings({ ctx, themePref, setTheme, sync }) {
               同步狀態：{!sync.online ? "離線中（改動會在連線後上傳）" : sync.inflight ? `同步中（${sync.inflight}）` : "已同步"}
               {sync.error ? `；最近錯誤：${sync.error}` : ""}
             </p>
-            <button className="btn" onClick={() => store.signOut()}>
-              登出
-            </button>
+            <LogoutButton />
           </>
         ) : (
           <>

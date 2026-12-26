@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Excalidraw, MainMenu, getSceneVersion, restoreElements, useHandleLibrary } from "@excalidraw/excalidraw";
 import "@excalidraw/excalidraw/index.css";
-import { store, CLIENT_ID } from "./store.js";
+import { store, CLIENT_ID, warnIfLarge, byteSize } from "./store.js";
 import { actions, getPage, touchPage } from "./registry.js";
 import { NoteCard, NotePicker, noteIdOf, noteLink } from "./NoteCard.jsx";
+import { mergeBoards, newVer } from "./merge.js";
+import { autoVersion, noteConflict, findVersionBody } from "./versions.js";
 
 
 // 物件貼齊：記住自己的選擇（預設開啟）
@@ -36,8 +38,10 @@ export default function Board({ pageId, theme }) {
     let first = true;
     const unsub = store.subscribeContent(pageId, (data, meta) => {
       if (first) {
+        // 離線又沒讀過：先等，不要當成空白白板
+        if (!data && meta?.fromCache) return setInitial("waiting");
         first = false;
-        loadScene(data).then(setInitial);
+        loadScene(data).then((scene) => setInitial({ ...scene, data }));
         return;
       }
       window.dispatchEvent(new CustomEvent("remote-board", { detail: { pageId, data, meta } }));
@@ -46,6 +50,7 @@ export default function Board({ pageId, theme }) {
   }, [pageId]);
 
   if (initial === undefined) return <div className="loading">載入白板中…</div>;
+  if (initial === "waiting") return <div className="loading">離線中：這台裝置還沒有這個白板，連上網路後會自動載入。</div>;
   return <BoardInner key={pageId} pageId={pageId} initial={initial} theme={theme} />;
 }
 
@@ -94,7 +99,7 @@ const libraryAdapter = {
   },
   async save({ libraryItems }) {
     const json = JSON.stringify(libraryItems);
-    if (json.length > 950_000) {
+    if (byteSize(json) > 1_000_000) {
       alert("素材庫太大，無法同步。請刪掉一些不常用的素材。");
       return;
     }
@@ -146,10 +151,51 @@ function BoardInner({ pageId, initial, theme }) {
   const timer = useRef(null);
   const pending = useRef(null);
   const applyingRemote = useRef(false);
+  // 版本標記（兩台裝置同時改時合併用）
+  const myVer = useRef(initial.data?.ver || null);
+  const lastBody = useRef(initial.data?.body || "");
+  const known = useRef(new Map(initial.data?.ver ? [[initial.data.ver, initial.data.body]] : []));
+  const pendingRemote = useRef(null);
+  const remember = (ver, body) => {
+    if (!ver) return;
+    known.current.set(ver, body);
+    if (known.current.size > 30) known.current.delete(known.current.keys().next().value);
+  };
+  const addMissingFiles = async (fileIds) => {
+    const missing = (fileIds || []).filter((id) => !api.current.getFiles()[id]);
+    if (!missing.length) return;
+    const files = await loadFiles(missing);
+    api.current.addFiles(Object.values(files));
+    missing.forEach((id) => savedFiles.current.add(id));
+  };
 
-  const save = () => {
+  // 另一台裝置也改了：以每個圖形為單位合併後再存
+  const mergeRemote = async (remote) => {
+    const a = api.current;
+    if (!a) return;
+    const baseBody = remote.base == null || remote.base === myVer.current ? lastBody.current : known.current.get(remote.base) ?? null;
+    const els = a.getSceneElementsIncludingDeleted().filter((e) => !e.isDeleted);
+    const mine = { elements: els, bg: a.getAppState().viewBackgroundColor };
+    const r = mergeBoards(baseBody ? parse({ body: baseBody }) : null, mine, parse(remote) || { elements: [] });
+    if (r.conflicts) noteConflict(pageId, remote.body, "board");
+    await addMissingFiles(r.scene.fileIds);
+    const elements = restoreElements(r.scene.elements, null);
+    applyingRemote.current = true;
+    a.updateScene({ elements });
+    lastVersion.current = getSceneVersion(elements);
+    setTimeout(() => (applyingRemote.current = false), 50);
+    remember(remote.ver, remote.body);
+    myVer.current = remote.ver || myVer.current;
+    lastBody.current = remote.body;
+    pending.current = { elements: a.getSceneElementsIncludingDeleted(), appState: a.getAppState(), files: a.getFiles() };
+  };
+
+  const save = async () => {
     clearTimeout(timer.current);
     timer.current = null;
+    const remote = pendingRemote.current;
+    pendingRemote.current = null;
+    if (remote) await mergeRemote(remote);
     const p = pending.current;
     pending.current = null;
     if (!p) return;
@@ -170,8 +216,15 @@ function BoardInner({ pageId, initial, theme }) {
     // 白板裡放了哪些筆記頁（給反向連結、關聯圖用）
     const links = [...new Set(live.map((e) => e.type === "embeddable" && noteIdOf(e.link)).filter(Boolean))].sort();
     if (links.join() !== (getPage(pageId)?.links || []).join()) actions.updatePage(pageId, { links });
-    if (body.length > 950_000) alert("這個白板內容太大，可能無法同步。建議分成兩個白板。");
-    store.putContent(pageId, { body, clientId: CLIENT_ID, savedAt: Date.now() }).catch(() => {});
+    warnIfLarge(pageId, body, "這個白板");
+    if (body === lastBody.current) return;
+    autoVersion(pageId, lastBody.current, "board", myVer.current);
+    const base = myVer.current;
+    const ver = newVer();
+    myVer.current = ver;
+    lastBody.current = body;
+    remember(ver, body);
+    store.putContent(pageId, { body, clientId: CLIENT_ID, savedAt: Date.now(), ver, base }).catch(() => {});
     touchPage(pageId);
   };
 
@@ -207,25 +260,57 @@ function BoardInner({ pageId, initial, theme }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 從修改紀錄點過來：移到那個圖形並選取它
+  useEffect(() => {
+    const on = (e) => {
+      if (e.detail.pageId !== pageId || !api.current) return;
+      const el = api.current.getSceneElements().find((x) => x.id === e.detail.id);
+      if (!el) return;
+      api.current.updateScene({ appState: { selectedElementIds: { [el.id]: true } } });
+      api.current.scrollToContent([el], { animate: true, fitToViewport: false });
+    };
+    window.addEventListener("focus-element", on);
+    return () => window.removeEventListener("focus-element", on);
+  }, [pageId]);
+
   // 其他裝置的變更
   useEffect(() => {
     const onRemote = async (e) => {
       const { pageId: pid, data, meta } = e.detail;
-      if (pid !== pageId || meta?.pending || !data || data.clientId === CLIENT_ID) return;
-      if (pending.current || Date.now() - lastLocalEdit.current < 2000) return;
+      if (pid !== pageId || !data?.body) return;
+      if (data.ver && data.ver === myVer.current) return;
+      if (data.base && data.base !== myVer.current && !known.current.has(data.base)) {
+        const b = await findVersionBody(pageId, data.base);
+        if (b) remember(data.base, b);
+      }
+      if (!data.ver && data.clientId === CLIENT_ID) return;
+      if (data.body === lastBody.current) {
+        if (data.ver) myVer.current = data.ver;
+        remember(data.ver, data.body);
+        return;
+      }
       const scene = parse(data);
       if (!scene || !api.current) return;
-      const missing = (scene.fileIds || []).filter((id) => !api.current.getFiles()[id]);
-      if (missing.length) {
-        const files = await loadFiles(missing);
-        api.current.addFiles(Object.values(files));
-        missing.forEach((id) => savedFiles.current.add(id));
+      remember(data.ver, data.body);
+      // 正在畫：先記著，存檔時合併
+      if (pending.current || Date.now() - lastLocalEdit.current < 2000) {
+        pendingRemote.current = data;
+        if (!timer.current) timer.current = setTimeout(save, 1000);
+        return;
       }
+      if (data.base && myVer.current && data.base !== myVer.current) {
+        // 對方沒看到這台存過的版本 → 合併
+        pendingRemote.current = data;
+        return save();
+      }
+      await addMissingFiles(scene.fileIds);
       const elements = restoreElements(scene.elements || [], null);
       applyingRemote.current = true;
       api.current.updateScene({ elements });
       lastVersion.current = getSceneVersion(elements);
       setTimeout(() => (applyingRemote.current = false), 50);
+      myVer.current = data.ver || null;
+      lastBody.current = data.body;
     };
     window.addEventListener("remote-board", onRemote);
     return () => window.removeEventListener("remote-board", onRemote);
@@ -289,7 +374,7 @@ function BoardInner({ pageId, initial, theme }) {
             </label>
           </div>
         )}
-        initialData={initial}
+        initialData={{ elements: initial.elements, files: initial.files, appState: initial.appState }}
         onChange={onChange}
         theme={theme}
         langCode="zh-TW"

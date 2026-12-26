@@ -108,7 +108,7 @@ export async function boardPng(body) {
 const isHint = (b) =>
   b.type === "paragraph" && Array.isArray(b.content) && b.content.length > 0 && b.content.every((c) => c.styles?.italic && c.styles?.textColor === "gray");
 
-async function blocksToMd(blocks, byId, depth = 0, base = 1, assets = null) {
+async function blocksToMd(blocks, byId, depth = 0, base = 1, assets = null, embedOk = null) {
   const lines = [];
   const pad = "  ".repeat(depth);
   let n = 0;
@@ -154,6 +154,11 @@ async function blocksToMd(blocks, byId, depth = 0, base = 1, assets = null) {
         break;
       }
       case "boardEmbed": {
+        // 給 AI 的資料夾：嵌入的白板自己也要有同步給 AI，才提供內容
+        if (embedOk && p.pageId && !embedOk(p.pageId)) {
+          lines.push("", `**嵌入白板「${titleOf(byId[p.pageId])}」**（這個白板沒有同步給 AI，內容不提供）`, "");
+          break;
+        }
         const d = p.pageId ? await store.getContent(p.pageId).catch(() => null) : null;
         lines.push("", `**嵌入白板「${titleOf(byId[p.pageId])}」**`, "");
         const png = assets ? await assets.board(p.pageId, d?.body) : null;
@@ -173,13 +178,13 @@ async function blocksToMd(blocks, byId, depth = 0, base = 1, assets = null) {
     }
     if (b.children?.length) {
       const inList = /ListItem$/.test(b.type);
-      lines.push(...(await blocksToMd(b.children, byId, inList ? depth + 1 : depth, base, assets)));
+      lines.push(...(await blocksToMd(b.children, byId, inList ? depth + 1 : depth, base, assets, embedOk)));
     }
   }
   return lines;
 }
 
-export async function pageToMarkdown(page, { byId, kids, withChildren = true, withLinked = false, assets = null, content = null, path: basePath = [], linkedRef = null, extra = "" }) {
+export async function pageToMarkdown(page, { byId, kids, withChildren = true, withLinked = false, assets = null, content = null, path: basePath = [], linkedRef = null, extra = "", embedOk = null }) {
   const out = [];
   const seen = new Set();
   const walk = async (p, level, path) => {
@@ -203,7 +208,7 @@ export async function pageToMarkdown(page, { byId, kids, withChildren = true, wi
         blocks = JSON.parse(data?.body || "[]");
       } catch {}
       // 頁面內的標題往下降一層，避免和頁名同級
-      const raw = (await blocksToMd(blocks, byId, 0, level, assets)).filter((l, i, a) => !(l === "" && a[i - 1] === ""));
+      const raw = (await blocksToMd(blocks, byId, 0, level, assets, embedOk)).filter((l, i, a) => !(l === "" && a[i - 1] === ""));
       // 標題底下沒有內容的，標明「尚未填寫」，讓 AI 知道這部分還沒決定
       const body = [];
       raw.forEach((l, i) => {

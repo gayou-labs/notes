@@ -199,6 +199,8 @@ function ItemCard({ it, ctx, onDone }) {
   const doImport = () =>
     run(async () => {
       if (stale && !confirm(staleText + "\n\n還是要匯入嗎？")) return setBusy("");
+      const manyN = it.action === "edit" && hunkRes ? hunkRes.filter((r) => r.ok && r.many).length : 0;
+      if (manyN && !confirm(`有 ${manyN} 處原文在頁面上出現不只一次，會改第一個出現的地方。\n確定位置沒錯的話再匯入；不確定的話可以先按「略過」，請 AI 多抄一點原文再送一次。\n\n要匯入嗎？`)) return setBusy("");
       if (it.action === "edit" && hunkRes && okCount < it.hunks.length && !confirm(`有 ${it.hunks.length - okCount} 處找不到原文，這次只會套用找得到的 ${okCount} 處。\n找不到的部分會留在 AI 建議裡，等你處理。\n\n要匯入嗎？`)) return setBusy("");
       const page = await importItem(it, { targetId, parentId });
       if (page) onDone(page);
@@ -300,7 +302,7 @@ function ItemCard({ it, ctx, onDone }) {
                   <div key={i} className="hunk">
                     <div className="hunk-head">
                       第 {i + 1} 處：{h.kind === "replace" ? (h.put ? "修改" : "刪除") : h.kind === "after" ? "在這段後面插入" : "在這段前面插入"}
-                      {r && (r.ok ? <span className="ok-tag">✓ 找到了{r.many ? "（有好幾處一樣，會改第一處）" : ""}</span> : <span className="bad-tag">✗ {r.why}</span>)}
+                      {r && (r.ok ? <span className={r.many ? "bad-tag" : "ok-tag"}>{r.many ? "⚠ 頁面上有好幾處一樣，會改第一處" : r.approx ? "✓ 找到了（在一段的中間，會插在這一段的" + (h.kind === "after" ? "後面）" : "前面）") : "✓ 找到了"}</span> : <span className="bad-tag">✗ {r.why}</span>)}
                     </div>
                     <pre className="diff">
                       {h.find.split("\n").map((t, j) => (
@@ -365,7 +367,7 @@ function LogRow({ e, ctx }) {
   const what =
     e.action === "new" || e.asNew ? `新增「${e.title}」` : e.action === "append" ? `補充「${e.title}」` : e.action === "edit" ? `修改「${e.title}」${e.count ? ` ${e.count} 處` : ""}` : `改寫「${e.title}」`;
   const undo = async () => {
-    const back = e.raw ? "\n\n這筆建議會放回上面，之後還可以重新匯入。" : "";
+    const back = (e.raw || e.hasRaw) ? "\n\n這筆建議會放回上面，之後還可以重新匯入。" : "";
     if (!confirm((e.action === "new" || e.asNew ? `把「${e.title}」移到垃圾桶？` : `把「${e.title}」恢復成這次修改前的內容？之後在這頁做的修改也會被蓋掉。`) + back)) return;
     setBusy(true);
     try {

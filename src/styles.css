@@ -505,3 +505,43 @@ a { color: inherit; text-decoration: none; }
 .toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 10px; max-width: calc(100vw - 24px); box-sizing: border-box; padding: 9px 12px 9px 16px; border-radius: 10px; background: var(--ink); color: var(--bg); font-size: 14px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18); }
 .toast a { color: inherit; font-weight: 600; text-decoration: underline; white-space: nowrap; }
 .toast .ibtn { color: inherit; }
+
+/* ---------- 每頁的 AI 修改紀錄 ---------- */
+.page-chips { position: fixed; right: 16px; bottom: 12px; z-index: 5; display: flex; gap: 6px; }
+.page-chips .bl-chip { position: static; }
+.hist { padding: 10px 12px; border-bottom: 1px solid var(--line); font-size: 14px; }
+.hist.undone .hist-what, .hist.undone .hist-note { opacity: 0.55; text-decoration: line-through; }
+.hist-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.hist .from { font-size: 12px; padding: 1px 8px; border-radius: 10px; background: var(--hover); border: 1px solid var(--line); }
+.hist .tag { font-size: 11px; color: var(--muted); border: 1px dashed var(--line); border-radius: 6px; padding: 0 6px; }
+.hist-what { margin-top: 4px; font-weight: 500; }
+.hist-note { color: var(--muted); font-size: 13px; margin-top: 2px; }
+.hist-acts { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.hist-diff { margin: 8px 0 0; max-height: 320px; overflow: auto; padding: 8px 10px; border-radius: 8px; background: var(--hover); font: 12px/1.55 ui-monospace, Consolas, "Noto Sans TC", monospace; white-space: pre-wrap; word-break: break-word; }
+.d-gap { color: var(--muted); text-align: center; }
+.toast span a { color: inherit; font-weight: 600; text-decoration: underline; }
+
+/* ---------- 兩台裝置衝突提示 ---------- */
+.conflict-banner { position: fixed; top: 54px; left: 50%; transform: translateX(-50%); z-index: 40; display: flex; align-items: center; gap: 10px; width: min(640px, calc(100vw - 24px)); box-sizing: border-box; padding: 10px 12px 10px 14px; border-radius: 10px; background: color-mix(in srgb, var(--warn) 18%, var(--bg)); border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--line)); font-size: 13.5px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1); }
+.conflict-banner span { flex: 1; }
+
+/* ---------- 修改清單（點一下跳到頁面並閃一下） ---------- */
+.chg-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.chg { display: flex; align-items: flex-start; gap: 8px; width: 100%; text-align: left; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); font: inherit; font-size: 13px; cursor: pointer; }
+.chg:hover { background: var(--hover); }
+.chg-kind { flex: none; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 6px; margin-top: 1px; }
+.chg-add .chg-kind { background: rgba(46, 160, 67, 0.15); color: #1F7A3A; }
+.chg-mod .chg-kind { background: rgba(233, 162, 59, 0.2); color: #9A5B00; }
+.chg-del .chg-kind { background: rgba(248, 81, 73, 0.14); color: #B42318; }
+.chg-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; word-break: break-word; }
+.chg-old { color: #B42318; text-decoration: line-through; text-decoration-color: rgba(180, 35, 24, 0.45); }
+.chg-new { color: #1F7A3A; }
+[data-theme="dark"] .chg-old { color: #FF8A80; }
+[data-theme="dark"] .chg-new { color: #6FD08C; }
+.chg-go { flex: none; color: var(--muted); font-size: 12px; }
+@keyframes flashHl { 0%, 34%, 68% { background: rgba(233, 162, 59, 0.45); } 17%, 51%, 85%, 100% { background: transparent; } }
+.flash-hl { animation: flashHl 2.4s ease-in-out; border-radius: 6px; }
+.mm-node.flash-hl { animation: flashHl 2.4s ease-in-out; box-shadow: 0 0 0 3px rgba(233, 162, 59, 0.7); }
+.hist-diff-box { margin-top: 6px; }
+.hist-diff-box .hint { margin-top: 6px; }
+.flash-overlay { position: absolute; z-index: 3; pointer-events: none; border-radius: 6px; }

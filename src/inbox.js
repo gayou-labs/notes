@@ -3,6 +3,7 @@
 import { useSyncExternalStore } from "react";
 import { store, uid16 } from "./store.js";
 import { gh, BASE, isConfigured } from "./aisync.js";
+import { newVer } from "./merge.js";
 import { actions, getPage, getPages, titleOf, linkedIds } from "./registry.js";
 
 const INBOX = BASE + "inbox/";
@@ -112,7 +113,14 @@ const inlineText = (content) => {
     .map((c) => (c.type === "text" ? c.text : c.type === "link" ? inlineText(c.content) : c.type === "pageLink" ? "[[" + (getPage(c.props?.pageId) ? titleOf(getPage(c.props.pageId)) : "") + "]]" : ""))
     .join("");
 };
-const norm = (t) => t.replace(/\s+/g, "").replace(/[，,。.、：:；;！!？?「」『』“”‘’"'`*_~（）()\[\]【】]/g, "").toLowerCase();
+// 比對原文：忽略空白、全形／半形和引號樣式的差別，但標點符號要一樣（不然「1.5」會被當成「15」）
+const norm = (t) =>
+  t
+    .normalize("NFKC")
+    .replace(/\s+/g, "")
+    .replace(/[“”「」『』"]/g, '"')
+    .replace(/[‘’']/g, "'")
+    .toLowerCase();
 const blankText = (t) => !norm(t) || /^（?(尚未填寫|空白頁面)）?$/.test(t.trim());
 const isSkippable = (b) => b.type === "paragraph" && !norm(inlineText(b.content)) && !(b.children || []).length;
 
@@ -147,6 +155,88 @@ function findInline(blocks, findText) {
   return hits;
 }
 
+// 把「含有要找的那幾行、而且裡面有換行」的段落拆成一行一段（保留文字樣式，第一段沿用原本的 ID）
+function splitParagraph(b) {
+  const lines = [[]];
+  for (const c of b.content) {
+    if (c.type !== "text" || !c.text.includes("\n")) {
+      lines.at(-1).push(c);
+      continue;
+    }
+    c.text.split("\n").forEach((part, i) => {
+      if (i > 0) lines.push([]);
+      if (part) lines.at(-1).push({ ...c, text: part });
+    });
+  }
+  return lines.map((content, i) => ({
+    ...b,
+    id: i === 0 ? b.id : crypto.randomUUID(),
+    content,
+    children: i === lines.length - 1 ? b.children || [] : [],
+  }));
+}
+function splitLineBlocks(blocks, want) {
+  let changed = false;
+  const walk = (arr) => {
+    for (let i = 0; i < arr.length; i++) {
+      const b = arr[i];
+      if (b.type === "paragraph" && Array.isArray(b.content) && inlineText(b.content).includes("\n")) {
+        const lines = inlineText(b.content).split("\n").map(norm);
+        if (want.some((w) => lines.includes(w))) {
+          const parts = splitParagraph(b);
+          arr.splice(i, 1, ...parts);
+          i += parts.length - 1;
+          changed = true;
+          continue;
+        }
+      }
+      if (b.children?.length) walk(b.children);
+    }
+  };
+  walk(blocks);
+  return changed;
+}
+
+// 段落最後多出來的空行（多按了一次換行）：要在它後面插入內容時拿掉，不然中間會空一行
+function trimTrailingBreaks(b) {
+  if (!Array.isArray(b?.content)) return;
+  for (let i = b.content.length - 1; i >= 0; i--) {
+    const c = b.content[i];
+    if (c.type !== "text") return;
+    const t = c.text.replace(/\n+$/, "");
+    if (t === c.text) return;
+    if (t) return void (b.content[i] = { ...c, text: t });
+    b.content.splice(i, 1);
+  }
+}
+
+// 在每一段「裡面的每一行」找原文（任何種類的段落都找）
+function findLineIn(blocks, w) {
+  const hits = [];
+  const walk = (arr) =>
+    arr.forEach((b, idx) => {
+      const t = inlineText(b.content);
+      if (t.includes("\n")) {
+        const lines = t.split("\n").map(norm);
+        // 開頭、結尾的空行不算（判斷是不是第一行／最後一行時）
+        let lo = 0,
+          hi = lines.length - 1;
+        while (lo < hi && !lines[lo]) lo++;
+        while (hi > lo && !lines[hi]) hi--;
+        for (let i = 0; i < lines.length; i++) {
+          let acc = "";
+          for (let k = i; k < lines.length && acc.length < w.length; k++) {
+            acc += lines[k];
+            if (acc === w) hits.push({ arr, idx, first: i <= lo, last: k >= hi });
+          }
+        }
+      }
+      if (b.children?.length) walk(b.children);
+    });
+  walk(blocks);
+  return hits.length ? { ...hits[0], many: hits.length > 1 } : null;
+}
+
 // 試著套用每一處修改；dry 時只檢查找不找得到
 export async function applyHunks(blocks, hunks) {
   blocks = JSON.parse(JSON.stringify(blocks || []));
@@ -159,14 +249,35 @@ export async function applyHunks(blocks, hunks) {
       results.push({ ok: false, why: "原文是空的" });
       continue;
     }
-    const hits = findRun(blocks, want);
+    let hits = findRun(blocks, want);
+    // 一段裡用換行（Shift+Enter 或貼上多行文字）隔開的幾行：先拆成獨立的段落再找一次
+    if (!hits.length && splitLineBlocks(blocks, want)) hits = findRun(blocks, want);
     if (hits.length) {
       const { arr, start, end } = hits[0];
-      if (h.kind === "replace") arr.splice(start, end - start + 1, ...putBlocks);
-      else if (h.kind === "after") arr.splice(end + 1, 0, ...putBlocks);
+      if (h.kind === "replace") {
+        // 沿用原本段落的 ID：紀錄上顯示成「修改」，兩台裝置合併時也認得出是同一段
+        const old = arr.slice(start, end + 1).filter((b) => !isSkippable(b));
+        putBlocks.forEach((b, i) => old[i] && (b.id = old[i].id));
+        arr.splice(start, end - start + 1, ...putBlocks);
+      }
+      else if (h.kind === "after") {
+        trimTrailingBreaks(arr[end]);
+        arr.splice(end + 1, 0, ...putBlocks);
+      }
       else arr.splice(start, 0, ...putBlocks);
       results.push({ ok: true, many: hits.length > 1 });
       continue;
+    }
+    // 原文是某一段（清單項目、標題…）裡用換行隔開的其中一行：插在那一段的前面或後面
+    if (h.kind !== "replace" && want.length === 1) {
+      const hit = findLineIn(blocks, want[0]);
+      if (hit) {
+        const { arr, idx, first, last } = hit;
+        if (h.kind === "after" && last) trimTrailingBreaks(arr[idx]);
+        arr.splice(h.kind === "after" ? idx + 1 : idx, 0, ...putBlocks);
+        results.push({ ok: true, many: hit.many, approx: h.kind === "after" ? !last : !first });
+        continue;
+      }
     }
     // 只引用了一句話
     const findText = h.find.trim();
@@ -366,7 +477,7 @@ export function autoScope(page) {
   if (!page || page.trashed) return null;
   let scope = null;
   for (let q = page, i = 0; q && i < 50; q = getPage(q.parentId), i++) {
-    if (q.aiExclude) return null;
+    if (q.aiExclude || q.trashed) return null;
     if (!scope && q.aiAuto) scope = q;
     if (q.aiSync) return scope;
   }
@@ -374,7 +485,7 @@ export function autoScope(page) {
 }
 export function isSynced(page) {
   for (let q = page, i = 0; q && i < 50; q = getPage(q.parentId), i++) {
-    if (q.aiExclude) return false;
+    if (q.aiExclude || q.trashed) return false;
     if (q.aiSync) return true;
   }
   return false;
@@ -395,6 +506,7 @@ async function autoCheck(it) {
     if (target.type !== "doc") return null;
     const res = await previewHunks(it, target);
     if (!res.every((r) => r.ok)) return null; // 有找不到的原文 → 交給你判斷
+    if (res.some((r) => r.many)) return null; // 原文在頁面上出現不只一次 → 不知道要改哪裡，交給你判斷
   }
   return { targetId: target.id };
 }
@@ -416,7 +528,7 @@ async function runAuto() {
       }
       try {
         const page = await importItem(it, { ...opts, auto: true, skipRemote: true });
-        done.push(page ? titleOf(getPage(page.id) || page) : it.title);
+        if (page) done.push({ id: page.id, title: titleOf(getPage(page.id) || page) });
       } catch (e) {
         // 套用失敗：改成等你手動處理
         await addPending([{ key: "local:" + uid16(), raw: it.raw, createdAt: Date.now(), autoFailed: String(e.message || e) }]);
@@ -426,7 +538,7 @@ async function runAuto() {
   } finally {
     autoRunning = false;
   }
-  if (done.length) set({ autoNote: { titles: [...new Set(done)], at: Date.now() } });
+  if (done.length) set({ autoNote: { pages: [...new Map(done.map((d) => [d.id, d])).values()], at: Date.now() } });
 }
 export const clearAutoNote = () => set({ autoNote: null });
 // 離開某一頁時：剛剛因為你開著而先不動的建議，現在套用（不用再讀 GitHub）
@@ -513,9 +625,28 @@ async function readBody(id) {
   const d = await store.getContent(id).catch(() => null);
   return d?.body || "";
 }
-function putBody(id, body) {
-  return store.putContent(id, { body, clientId: "ai-inbox", savedAt: Date.now() });
+// 改之前一定要從雲端讀到最新內容；讀不到（例如沒網路）就不改，免得用舊內容或空白蓋掉
+async function readCurrent(id) {
+  let d;
+  try {
+    d = await (store.getContentFromServer || store.getContent)(id);
+  } catch {
+    throw new Error("讀不到這一頁目前的內容（可能沒有網路），這次先不動它，請稍後再試");
+  }
+  return { body: d?.body || "", ver: d?.ver || null };
 }
+const lastPut = {};
+function putBody(id, body, base = null) {
+  if (new Blob([body]).size > 1_040_000) throw new Error("套用後這一頁會超過容量上限（約 1MB），先不匯入。可以請 AI 改成新增一個子頁面");
+  lastPut[id] = body;
+  return store.putContent(id, { body, clientId: "ai-inbox", savedAt: Date.now(), ver: newVer(), base });
+}
+const parseBlocks = (body) => {
+  if (!body) return [];
+  const b = JSON.parse(body); // 內容壞掉就讓它丟錯，不要當成空白頁繼續
+  if (!Array.isArray(b)) throw new Error("這一頁的內容格式看不懂，先不匯入");
+  return b;
+};
 
 // 預覽：每一處找不找得到
 export async function previewHunks(it, page) {
@@ -533,14 +664,95 @@ export async function getLog() {
     return [];
   }
 }
-async function addLog(entry, backup) {
+// 紀錄寫不進去不影響已經改好的內容（只是少一筆紀錄）
+async function addLog(entry) {
+  try {
+    await addLogInner(entry);
+  } catch (e) {
+    console.error("AI 修改紀錄寫入失敗", e);
+  }
+}
+async function addLogInner(entry) {
   const log = await getLog();
-  if (backup !== undefined) await store.putKV("ai-undo-" + entry.id, backup);
+  if (entry.hasBackup && lastPut[entry.pageId] !== undefined && new Blob([lastPut[entry.pageId]]).size < 1_000_000)
+    await store.putKV("ai-after-" + entry.id, lastPut[entry.pageId]);
+  // 建議原文另外存（可能很長），清單裡只留摘要
+  if (entry.raw) {
+    if (new Blob([entry.raw]).size < 900_000) {
+      await store.putKV("ai-raw-" + entry.id, entry.raw);
+      entry = { ...entry, hasRaw: true };
+    }
+    entry = { ...entry, raw: undefined };
+    delete entry.raw;
+  }
   log.unshift(entry);
-  const keep = log.slice(0, 20);
-  for (const old of log.slice(20)) if (old.hasBackup) store.removeKV("ai-undo-" + old.id).catch?.(() => {});
-  await store.putKV(LOG_KEY, JSON.stringify(keep));
+  // 修改前後的內容由「這一頁的 AI 修改紀錄」負責清理，這裡只保留最近 20 筆清單
+  await store.putKV(LOG_KEY, JSON.stringify(log.slice(0, 20)));
+  await addPageHistory(entry);
   window.dispatchEvent(new Event("ai-inbox-log"));
+}
+
+/* ---------- 每一頁自己的 AI 修改紀錄 ---------- */
+const HIST = (id) => "ai-history-" + id;
+export async function getPageHistory(pageId) {
+  try {
+    return JSON.parse((await store.getKV(HIST(pageId))) || "[]");
+  } catch {
+    return [];
+  }
+}
+async function addPageHistory(entry) {
+  const list = await getPageHistory(entry.pageId);
+  list.unshift(entry);
+  // 每頁留 30 筆紀錄；最近 10 筆保留修改前後內容（可以看差異、復原）
+  for (const old of list.slice(10)) {
+    if (old.hasBackup || old.hasRaw) {
+      store.removeKV("ai-undo-" + old.id).catch?.(() => {});
+      store.removeKV("ai-after-" + old.id).catch?.(() => {});
+      store.removeKV("ai-raw-" + old.id).catch?.(() => {});
+      old.hasBackup = false;
+      old.hasRaw = false;
+      old.pruned = true;
+    }
+  }
+  await store.putKV(HIST(entry.pageId), JSON.stringify(list.slice(0, 30)));
+  window.dispatchEvent(new CustomEvent("ai-history", { detail: entry.pageId }));
+}
+// 某一次 AI 修改的前後內容
+export async function historyBodies(entry) {
+  const [a, b] = await Promise.all([store.getKV("ai-undo-" + entry.id), store.getKV("ai-after-" + entry.id)]);
+  return a == null || b == null ? null : [a, b];
+}
+// 看某一次改了什麼：修改前、修改後各轉成文字再比較
+export async function historyDiff(page, entry) {
+  const [a, b] = await Promise.all([store.getKV("ai-undo-" + entry.id), store.getKV("ai-after-" + entry.id)]);
+  if (a == null || b == null) return null;
+  const [ma, mb] = await Promise.all([bodyToMarkdown(page, a), bodyToMarkdown(page, b)]);
+  return lineDiff(ma, mb);
+}
+export async function bodyToMarkdown(page, body) {
+  if (page.type === "mindmap") {
+    const { parseMap, mapToOutline } = await import("./MindMap.jsx");
+    const map = parseMap({ body });
+    return map ? mapToOutline(map, titleOf(page)).join("\n").trim() : "";
+  }
+  const { pageToMarkdown } = await import("./md.js");
+  const md = await pageToMarkdown(page, { byId: Object.fromEntries(getPages().map((p) => [p.id, p])), kids: () => [], withChildren: false, content: { body } }).catch(() => "");
+  return md.split("\n").slice(2).join("\n").replace(/^\n+/, "").trim();
+}
+// 只留有改到的行和前後各一行
+export function compactDiff(diff, ctx = 1) {
+  const keep = diff.map(() => false);
+  diff.forEach((d, i) => {
+    if (d.k !== " ") for (let j = Math.max(0, i - ctx); j <= Math.min(diff.length - 1, i + ctx); j++) keep[j] = true;
+  });
+  const out = [];
+  diff.forEach((d, i) => {
+    if (keep[i]) out.push(d);
+    else if (out.length && out.at(-1).k !== "gap") out.push({ k: "gap", t: "⋯" });
+  });
+  if (out.at(-1)?.k === "gap") out.pop();
+  return out;
 }
 
 // opts: { targetId, parentId }（你在畫面上選的頁面）
@@ -575,21 +787,26 @@ export async function importItem(it, { targetId, parentId, asNew = false, _orig 
   const page = getPage(targetId);
   if (!page || page.trashed) throw new Error("請先選要修改哪一頁");
   if (page.type === "board") throw new Error("白板不能用這種方式修改");
-  const before = await readBody(page.id);
+  const cur = await readCurrent(page.id);
+  const before = cur.body;
+  // 先把修改前的內容存好，存不進去就不改
+  const backupKey = "ai-undo-" + logBase.id;
+  const backup = async () => {
+    if (new Blob([before]).size >= 1_000_000) throw new Error("這一頁太大，沒辦法先留備份，這次先不匯入");
+    await store.putKV(backupKey, before);
+  };
   if (it.action === "edit") {
     if (page.type !== "doc") throw new Error("只有文件可以只改某幾段；心智圖請用補充或改寫");
-    let old = [];
-    try {
-      old = JSON.parse(before || "[]");
-    } catch {}
+    const old = parseBlocks(before);
     const { blocks, results } = await applyHunks(old, it.hunks);
     const okN = results.filter((r) => r.ok).length;
     if (!okN) throw new Error("每一處的原文都找不到，沒有東西可以套用");
-    await putBody(page.id, JSON.stringify(blocks));
+    await backup();
+    await putBody(page.id, JSON.stringify(blocks), cur.ver);
     const links = linkedIds(blocks);
     if (links.join() !== (page.links || []).join()) actions.updatePage(page.id, { links });
     actions.updatePage(page.id, {});
-    await addLog({ ...logBase, pageId: page.id, title: titleOf(page), hasBackup: true, count: okN }, before);
+    await addLog({ ...logBase, pageId: page.id, title: titleOf(page), hasBackup: true, count: okN });
     await removeRemote(it, "已匯入").catch(() => {});
     drop(it.key);
     // 找不到原文的那幾處：放回收件匣，等你處理
@@ -602,23 +819,23 @@ export async function importItem(it, { targetId, parentId, asNew = false, _orig 
   }
   if (page.type === "mindmap") {
     const { parseMap } = await import("./MindMap.jsx");
-    const map = parseMap({ body: before }) || { root: { id: "root", text: "", children: [] } };
+    const map = before ? parseMap({ body: before }) : { root: { id: "root", text: "", children: [] } };
+    if (!map) throw new Error("這張心智圖的內容格式看不懂，先不匯入");
     const nodes = outlineToNodes(it.body);
     map.root.children = it.action === "replace" ? nodes : [...(map.root.children || []), ...nodes];
-    await putBody(page.id, JSON.stringify(map));
+    await backup();
+    await putBody(page.id, JSON.stringify(map), cur.ver);
   } else {
-    let old = [];
-    try {
-      old = JSON.parse(before || "[]");
-    } catch {}
+    const old = parseBlocks(before);
     const add = await mdToBlocks(it.body);
-    const blocks = it.action === "replace" ? add : [...(Array.isArray(old) ? old : []), ...add];
-    await putBody(page.id, JSON.stringify(blocks));
+    const blocks = it.action === "replace" ? add : [...old, ...add];
+    await backup();
+    await putBody(page.id, JSON.stringify(blocks), cur.ver);
     const links = linkedIds(blocks);
     if (links.join() !== (page.links || []).join()) actions.updatePage(page.id, { links });
   }
   actions.updatePage(page.id, {});
-  await addLog({ ...logBase, pageId: page.id, title: titleOf(page), hasBackup: true }, before);
+  await addLog({ ...logBase, pageId: page.id, title: titleOf(page), hasBackup: true });
   await removeRemote(it, "已匯入").catch(() => {});
   drop(it.key);
   return page;
@@ -630,18 +847,39 @@ export async function undoLog(entry) {
   } else {
     const backup = await store.getKV("ai-undo-" + entry.id);
     if (backup == null) throw new Error("找不到修改前的內容");
-    await putBody(entry.pageId, backup);
+    const cur = await readCurrent(entry.pageId);
+    await putBody(entry.pageId, backup, cur.ver);
     actions.updatePage(entry.pageId, {});
   }
+  const rawOf = async (x) => x.raw || (x.hasRaw ? await store.getKV("ai-raw-" + x.id).catch(() => null) : null);
+  entry = { ...entry, raw: await rawOf(entry) };
   // 建議放回收件匣：想再加回來可以重新匯入，真的不要再按「略過」
   if (entry.raw)
     await addPending([
       { key: "local:" + uid16(), raw: entry.raw, restored: true, createdAt: Date.now(), basedOn: Date.now(), targetId: entry.targetId || entry.pageId, parentId: entry.parentId || "" },
     ]);
+  // 恢復成「這次修改前」＝之後 AI 對這一頁的修改也一起不見了：一起標成已復原，建議也放回去
+  const later = [];
+  if (!(entry.action === "new" || entry.asNew)) {
+    const hist = await getPageHistory(entry.pageId);
+    const at = hist.findIndex((x) => x.id === entry.id);
+    for (const x of hist.slice(0, Math.max(0, at))) if (!x.undone && !(x.action === "new" || x.asNew)) later.push({ ...x, raw: await rawOf(x) });
+    for (const x of later)
+      if (x.raw) await addPending([{ key: "local:" + uid16(), raw: x.raw, restored: true, createdAt: Date.now(), basedOn: Date.now(), targetId: x.targetId || x.pageId, parentId: x.parentId || "" }]);
+  }
   const log = await getLog();
-  const i = log.findIndex((x) => x.id === entry.id);
-  if (i >= 0) log[i] = { ...log[i], undone: true, putBack: !!entry.raw };
+  for (const x of [entry, ...later]) {
+    const i = log.findIndex((y) => y.id === x.id);
+    if (i >= 0) log[i] = { ...log[i], undone: true, putBack: !!x.raw };
+  }
   await store.putKV(LOG_KEY, JSON.stringify(log));
+  const hist = await getPageHistory(entry.pageId);
+  for (const x of [entry, ...later]) {
+    const i = hist.findIndex((y) => y.id === x.id);
+    if (i >= 0) hist[i] = { ...hist[i], undone: true, putBack: !!x.raw, ...(x !== entry ? { cascaded: true } : {}) };
+  }
+  await store.putKV(HIST(entry.pageId), JSON.stringify(hist));
+  window.dispatchEvent(new CustomEvent("ai-history", { detail: entry.pageId }));
   window.dispatchEvent(new Event("ai-inbox-log"));
 }
 

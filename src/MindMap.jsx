@@ -1,7 +1,9 @@
 // 心智圖：想到什麼就往外長。Tab＝子分支、Enter＝同層分支、F2／雙擊＝編輯、Delete＝刪除
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { store, CLIENT_ID, uid16 } from "./store.js";
+import { store, CLIENT_ID, uid16, warnIfLarge } from "./store.js";
 import { actions, titleOf, touchPage } from "./registry.js";
+import { mergeMaps, newVer } from "./merge.js";
+import { autoVersion, noteConflict, findVersionBody } from "./versions.js";
 
 const COLORS = ["#E07A5F", "#3D8BD9", "#59A96A", "#C77DFF", "#E9A23B", "#2EC4B6", "#F15BB5", "#8D99AE"];
 const GAP_X = 56;
@@ -106,37 +108,109 @@ export default function MindMap({ page, theme }) {
   const lastLocal = useRef(0);
   const timer = useRef(null);
   const lastBody = useRef("");
+  const [waiting, setWaiting] = useState(false);
+  // 版本標記（兩台裝置同時改時合併用）
+  const myVer = useRef(null);
+  const known = useRef(new Map());
+  const pendingRemote = useRef(null);
+  const editingRef = useRef(null);
+  editingRef.current = editing;
+  const remember = (ver, body) => {
+    if (!ver) return;
+    known.current.set(ver, body);
+    if (known.current.size > 30) known.current.delete(known.current.keys().next().value);
+  };
   const centered = useRef(false);
   const rootText = titleOf(page);
 
   // 讀取＋遠端更新
   useEffect(() => {
     let first = true;
-    return store.subscribeContent(page.id, (data, meta) => {
+    return store.subscribeContent(page.id, async (data, meta) => {
       if (first) {
+        // 離線又沒讀過：先等，不要建立範本（不然連上網路後會蓋掉原本的圖）
+        if (!data && meta?.fromCache) return setWaiting(true);
         first = false;
-        const m = parseMap(data) || emptyMap();
-        lastBody.current = data?.body || "";
-        setMap(m);
-        if (!data?.body) save(m);
+        setWaiting(false);
+        const m = parseMap(data);
+        if (m) {
+          lastBody.current = data.body;
+          myVer.current = data.ver || null;
+          remember(data.ver, data.body);
+          setMap(m);
+        } else {
+          // 雲端確認過真的沒有內容，才建立範本
+          const t = emptyMap();
+          setMap(t);
+          save(t);
+        }
         return;
       }
-      if (meta?.pending || !data?.body || data.clientId === CLIENT_ID || data.body === lastBody.current) return;
-      if (dirty.current || editing || Date.now() - lastLocal.current < 1500) return;
-      const m = parseMap(data);
-      if (m) {
-        lastBody.current = data.body;
-        setMap(m);
+      if (!data?.body) return;
+      if (data.ver && data.ver === myVer.current) return;
+      if (data.base && data.base !== myVer.current && !known.current.has(data.base)) {
+        const b = await findVersionBody(page.id, data.base);
+        if (b) remember(data.base, b);
       }
+      if (!data.ver && data.clientId === CLIENT_ID) return;
+      if (data.body === lastBody.current) {
+        if (data.ver) myVer.current = data.ver;
+        remember(data.ver, data.body);
+        return;
+      }
+      const m = parseMap(data);
+      if (!m) return;
+      remember(data.ver, data.body);
+      if (dirty.current || editingRef.current || Date.now() - lastLocal.current < 1500) {
+        pendingRemote.current = data;
+        if (!timer.current)
+          timer.current = setTimeout(() => {
+            timer.current = null;
+            dirty.current = false;
+            if (mapRef.current) save(mapRef.current);
+          }, 600);
+        return;
+      }
+      if (!data.base || !myVer.current || data.base === myVer.current) {
+        lastBody.current = data.body;
+        myVer.current = data.ver || null;
+        setMap(m);
+        return;
+      }
+      pendingRemote.current = data;
+      if (mapRef.current) save(mapRef.current);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page.id]);
 
   const save = (m) => {
+    let base = myVer.current;
+    const remote = pendingRemote.current;
+    pendingRemote.current = null;
+    if (remote) {
+      // 另一台裝置也改了：以分支為單位合併
+      const baseBody = remote.base == null || remote.base === myVer.current ? lastBody.current : known.current.get(remote.base) ?? null;
+      const r = mergeMaps(baseBody ? parseMap({ body: baseBody }) : null, m, parseMap(remote));
+      if (r.conflicts) noteConflict(page.id, remote.body, "mindmap");
+      m = r.map;
+      setMap(m);
+      base = remote.ver || null;
+      remember(remote.ver, remote.body);
+      if (JSON.stringify(m) === remote.body) {
+        lastBody.current = remote.body;
+        myVer.current = remote.ver || myVer.current;
+        return;
+      }
+    }
     const body = JSON.stringify(m);
-    if (body === lastBody.current) return;
+    if (!remote && body === lastBody.current) return;
+    warnIfLarge(page.id, body, "這張心智圖");
+    autoVersion(page.id, lastBody.current, "mindmap", myVer.current);
+    const ver = newVer();
     lastBody.current = body;
-    store.putContent(page.id, { body, clientId: CLIENT_ID, savedAt: Date.now() }).catch(() => {});
+    myVer.current = ver;
+    remember(ver, body);
+    store.putContent(page.id, { body, clientId: CLIENT_ID, savedAt: Date.now(), ver, base }).catch(() => {});
     touchPage(page.id); // 更新「最後編輯時間」
   };
   const mapRef = useRef(null);
@@ -221,6 +295,31 @@ export default function MindMap({ page, theme }) {
     const r = box.current.getBoundingClientRect();
     setView({ x: 40, y: r.height / 2 - L.pos.root.y - L.pos.root.h / 2, k: 1 });
   }, [L]);
+
+  // 從修改紀錄點過來：展開上層、選到它、閃一下
+  const [flash, setFlash] = useState(null);
+  useEffect(() => {
+    const on = (e) => {
+      if (e.detail.pageId !== page.id) return;
+      const id = e.detail.id;
+      const m = mapRef.current;
+      const path = m && findPath(m.root, id);
+      if (!path) return;
+      if (path.slice(0, -1).some((n) => n.collapsed))
+        change((next) => {
+          findPath(next.root, id)
+            .slice(0, -1)
+            .forEach((n) => (n.collapsed = false));
+        }, { keepHistory: false });
+      setSel(id);
+      setFlash(null);
+      setTimeout(() => setFlash(id), 30);
+      setTimeout(() => setFlash((f) => (f === id ? null : f)), 2600);
+    };
+    window.addEventListener("focus-node", on);
+    return () => window.removeEventListener("focus-node", on);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page.id]);
 
   // 選到的分支跑出畫面時，自動把畫面移過去（手機上特別需要）
   useEffect(() => {
@@ -404,7 +503,7 @@ export default function MindMap({ page, theme }) {
     setView({ x: 40, y: r.height / 2 - (L.pos.root.y + L.pos.root.h / 2), k: 1 });
   };
 
-  if (map === undefined) return <div className="loading">載入心智圖中…</div>;
+  if (map === undefined) return <div className="loading">{waiting ? "離線中：這台裝置還沒有這張心智圖，連上網路後會自動載入。" : "載入心智圖中…"}</div>;
   const nodes = Object.values(L.pos);
   const dark = theme === "dark";
   const editId = editing?.split("|")[0];
@@ -442,7 +541,7 @@ export default function MindMap({ page, theme }) {
             return (
               <div
                 key={node.id}
-                className={"mm-node d" + Math.min(depth, 2) + (sel === node.id ? " sel" : "")}
+                className={"mm-node d" + Math.min(depth, 2) + (sel === node.id ? " sel" : "") + (flash === node.id ? " flash-hl" : "")}
                 style={{ left: x, top: y, width: w, minHeight: h, "--c": color }}
                 onPointerDown={(e) => {
                   e.stopPropagation();

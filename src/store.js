@@ -50,19 +50,23 @@ function track(p) {
 }
 
 /* ---------- 本機模式：簡單的 IndexedDB 鍵值庫 ---------- */
+// 測試用：本機模式加上 ?sim=A / ?sim=B，可以在同一個瀏覽器模擬兩台裝置（含離線）
+const SIM = import.meta.env.VITE_LOCAL === "1" ? new URLSearchParams(location.search).get("sim") : null;
+const LOCAL_DB = NS + "notes-local" + (SIM ? "-" + SIM : "");
+function openDb(name) {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open(name, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("kv");
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
 function idb() {
-  if (!idb.p) {
-    idb.p = new Promise((res, rej) => {
-      const r = indexedDB.open(NS + "notes-local", 1);
-      r.onupgradeneeded = () => r.result.createObjectStore("kv");
-      r.onsuccess = () => res(r.result);
-      r.onerror = () => rej(r.error);
-    });
-  }
+  if (!idb.p) idb.p = openDb(LOCAL_DB);
   return idb.p;
 }
-async function idbAll() {
-  const db = await idb();
+async function dbAll(dbp) {
+  const db = await dbp;
   return new Promise((res, rej) => {
     const out = {};
     const tx = db.transaction("kv").objectStore("kv").openCursor();
@@ -76,8 +80,8 @@ async function idbAll() {
     tx.onerror = () => rej(tx.error);
   });
 }
-async function idbSet(key, val) {
-  const db = await idb();
+async function dbSet(dbp, key, val) {
+  const db = await dbp;
   return new Promise((res, rej) => {
     const tx = db.transaction("kv", "readwrite");
     if (val === undefined) tx.objectStore("kv").delete(key);
@@ -86,11 +90,28 @@ async function idbSet(key, val) {
     tx.onerror = () => rej(tx.error);
   });
 }
+async function dbGet(dbp, key) {
+  const db = await dbp;
+  return new Promise((res, rej) => {
+    const r = db.transaction("kv").objectStore("kv").get(key);
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+const idbAll = () => dbAll(idb());
 
 function createLocalBackend() {
-  const data = { pages: {}, content: {}, files: {}, kv: {} };
+  const data = { pages: {}, content: {}, files: {}, kv: {}, versions: {} };
   const subs = { pages: new Set(), content: new Map(), kv: new Map() };
   let ready;
+
+  // ---- 模擬「雲端」：同一個瀏覽器裡共用的資料庫＋廣播 ----
+  const server = SIM ? openDb("notes-sim-server") : null;
+  const bc = SIM ? new BroadcastChannel("notes-sim") : null;
+  let online = true;
+  const queue = [];
+  const sim = SIM ? (window.__sim = { device: SIM, online: () => online, setOnline: (v) => setOnline(v) }) : null;
+  void sim;
 
   const load = async () => {
     const all = await idbAll();
@@ -98,13 +119,74 @@ function createLocalBackend() {
       const [col, ...rest] = k.split(":");
       if (data[col]) data[col][rest.join(":")] = v;
     }
+    if (SIM && online) await pullAll(false, ["pages", "kv"]);
   };
-  const persist = (col, id, val) => idbSet(`${col}:${id}`, val);
+  const persist = (col, id, val) => dbSet(idb(), `${col}:${id}`, val);
   const emitPages = () => {
     const list = Object.values(data.pages);
     subs.pages.forEach((cb) => cb(list));
   };
-  const emitDoc = (map, col, id) => (map.get(id) || new Set()).forEach((cb) => cb(data[col][id] ?? null));
+  const emitDoc = (map, col, id, meta) => (map.get(id) || new Set()).forEach((cb) => cb(data[col][id] ?? null, meta));
+  const emitAny = (col, id, meta) => {
+    if (col === "pages") emitPages();
+    else if (col === "content") emitDoc(subs.content, "content", id, meta);
+    else if (col === "kv") emitDoc(subs.kv, "kv", id, meta);
+  };
+
+  // 寫入：先改本機，再送到「雲端」（離線時排隊，連上後依序送出＝和 Firestore 一樣後寫的贏）
+  const send = async (col, id, val) => {
+    if (!SIM) return;
+    if (!online) return queue.push([col, id, val]);
+    await dbSet(server, `${col}:${id}`, val);
+    bc.postMessage({ col, id });
+  };
+  const write = (col, id, val, meta) => {
+    if (val === undefined) delete data[col][id];
+    else data[col][id] = val;
+    emitAny(col, id, meta);
+    return track(Promise.all([persist(col, id, val), send(col, id, val)]));
+  };
+  // 從「雲端」拿最新的資料，有變的通知畫面
+  const pullOne = async (col, id) => {
+    const val = await dbGet(server, `${col}:${id}`);
+    if (JSON.stringify(val) === JSON.stringify(data[col][id])) return false;
+    if (val === undefined) delete data[col][id];
+    else data[col][id] = val;
+    await persist(col, id, val);
+    return true;
+  };
+  // 跟 Firestore 一樣：頁面清單、設定一直在同步；頁面內容只有「正在看」的才會更新
+  const watching = (col, id) => col !== "content" || !!subs.content.get(id)?.size;
+  async function pullAll(emit = true, cols = null) {
+    const all = await dbAll(server);
+    const keys = new Set(Object.keys(all));
+    for (const col of Object.keys(data)) for (const id of Object.keys(data[col])) keys.add(`${col}:${id}`);
+    for (const k of keys) {
+      const [col, ...rest] = k.split(":");
+      const id = rest.join(":");
+      if (!data[col] || (cols && !cols.includes(col)) || !watching(col, id)) continue;
+      if ((await pullOne(col, id)) && emit) emitAny(col, id, { pending: false, fromCache: false });
+    }
+    // 原本離線時讀不到的頁面：雲端確認過了
+    if (emit) for (const [id, set] of subs.content) if (!(id in data.content)) set.forEach((cb) => cb(null, { pending: false, fromCache: false }));
+  }
+  async function setOnline(v) {
+    online = v;
+    emitStatus();
+    if (!v) return;
+    while (queue.length) {
+      const [col, id, val] = queue.shift();
+      await dbSet(server, `${col}:${id}`, val);
+      bc.postMessage({ col, id });
+    }
+    await pullAll(true);
+  }
+  if (bc)
+    bc.onmessage = async (e) => {
+      if (!online) return;
+      const { col, id } = e.data;
+      if (data[col] && watching(col, id) && (await pullOne(col, id))) emitAny(col, id, { pending: false, fromCache: false });
+    };
 
   return {
     mode: "local",
@@ -114,36 +196,49 @@ function createLocalBackend() {
       onUser({ uid: "local", name: "本機", email: "" });
     },
     async signIn() {},
-    async signOut() {},
+    async signOut({ clear = false } = {}) {
+      if (clear) await clearDeviceStorage();
+    },
     subscribePages(cb) {
       subs.pages.add(cb);
       ready.then(() => cb(Object.values(data.pages)));
       return () => subs.pages.delete(cb);
     },
     putPage(meta) {
-      data.pages[meta.id] = { ...(data.pages[meta.id] || {}), ...meta };
-      emitPages();
-      return track(persist("pages", meta.id, data.pages[meta.id]));
+      return write("pages", meta.id, { ...(data.pages[meta.id] || {}), ...meta });
     },
     async removePage(id) {
-      delete data.pages[id];
-      delete data.content[id];
-      emitPages();
-      await track(Promise.all([persist("pages", id), persist("content", id)]));
+      await Promise.all([write("pages", id, undefined), write("content", id, undefined)]);
     },
     subscribeContent(id, cb) {
       if (!subs.content.has(id)) subs.content.set(id, new Set());
       subs.content.get(id).add(cb);
-      ready.then(() => cb(data.content[id] ?? null));
+      ready.then(async () => {
+        const local = data.content[id];
+        if (!SIM) return cb(local ?? null, { pending: false, fromCache: false });
+        if (local !== undefined) cb(local, { pending: false, fromCache: true });
+        if (!online) {
+          if (local === undefined) cb(null, { pending: false, fromCache: true });
+          return;
+        }
+        const changed = await pullOne("content", id);
+        if (changed || local === undefined) cb(data.content[id] ?? null, { pending: false, fromCache: false });
+      });
       return () => subs.content.get(id)?.delete(cb);
     },
     putContent(id, val) {
-      data.content[id] = val;
-      emitDoc(subs.content, "content", id);
-      return track(persist("content", id, val));
+      return write("content", id, val, { pending: true, fromCache: false });
     },
     async getContent(id) {
       await ready;
+      if (SIM && online) await pullOne("content", id);
+      else if (SIM && !(id in data.content)) throw new Error("離線中，這台裝置沒有這一頁的資料");
+      return data.content[id] ?? null;
+    },
+    async getContentFromServer(id) {
+      await ready;
+      if (SIM && !online) throw new Error("離線中，讀不到雲端的資料");
+      if (SIM) await pullOne("content", id);
       return data.content[id] ?? null;
     },
     async getAllContent() {
@@ -151,11 +246,14 @@ function createLocalBackend() {
       return { ...data.content };
     },
     putFile(id, val) {
-      data.files[id] = val;
-      return track(persist("files", id, val));
+      return write("files", id, val);
+    },
+    removeFile(id) {
+      return write("files", id, undefined);
     },
     async getFile(id) {
       await ready;
+      if (SIM && online && !(id in data.files)) await pullOne("files", id);
       return data.files[id] ?? null;
     },
     async getAllFiles() {
@@ -169,22 +267,34 @@ function createLocalBackend() {
       return () => subs.kv.get(key)?.delete(cb);
     },
     putKV(key, val) {
-      data.kv[key] = val;
-      emitDoc(subs.kv, "kv", key);
-      return track(persist("kv", key, val));
+      return write("kv", key, val);
     },
     removeKV(key) {
-      delete data.kv[key];
-      emitDoc(subs.kv, "kv", key);
-      return track(persist("kv", key));
+      return write("kv", key, undefined);
     },
     async getKV(key) {
       await ready;
+      if (SIM && online) await pullOne("kv", key);
       return data.kv[key] ?? null;
     },
     async getAllKV() {
       await ready;
       return { ...data.kv };
+    },
+    // 每頁的版本紀錄
+    putVersion(pageId, v) {
+      const id = `${pageId}__${v.at}`;
+      return write("versions", id, { ...v, id, pageId });
+    },
+    async listVersions(pageId) {
+      await ready;
+      if (SIM && online) await pullAll(false, ["versions"]);
+      return Object.values(data.versions)
+        .filter((v) => v.pageId === pageId)
+        .sort((a, b) => b.at - a.at);
+    },
+    removeVersion(id) {
+      return write("versions", id, undefined);
     },
   };
 }
@@ -233,8 +343,17 @@ async function createFirebaseBackend() {
       provider.setCustomParameters({ prompt: "select_account" });
       await A.signInWithPopup(auth, provider);
     },
-    async signOut() {
+    // clear：一起清掉這台裝置上的筆記快取、GitHub 鑰匙等（公司或公用電腦用）
+    async signOut({ clear = false } = {}) {
       await A.signOut(auth);
+      if (!clear) return;
+      try {
+        await F.terminate(db);
+        await F.clearIndexedDbPersistence(db);
+      } catch (e) {
+        console.warn("清除離線快取時出錯，改用刪除資料庫的方式", e);
+      }
+      await clearDeviceStorage();
     },
     subscribePages(cb) {
       return F.onSnapshot(
@@ -252,10 +371,23 @@ async function createFirebaseBackend() {
     async removePage(id) {
       await track(Promise.all([F.deleteDoc(ref("pages", id)), F.deleteDoc(ref("content", id))]));
     },
+    // fromCache：資料是不是只來自這台裝置的快取（離線、還沒跟雲端確認過）
+    // 只在內容改變、或第一次跟雲端確認時通知，自己存檔被雲端確認這種「只有狀態改變」不通知
     subscribeContent(id, cb) {
+      let lastKey = null;
+      let lastFromCache = true;
       return F.onSnapshot(
         ref("content", id),
-        (snap) => cb(snap.exists() ? snap.data() : null, { pending: snap.metadata.hasPendingWrites }),
+        { includeMetadataChanges: true },
+        (snap) => {
+          const data = snap.exists() ? snap.data() : null;
+          const fromCache = snap.metadata.fromCache;
+          const key = data ? `${data.ver || ""}|${data.savedAt || ""}|${data.clientId || ""}|${(data.body || "").length}` : "null";
+          if (lastKey !== null && key === lastKey && !(lastFromCache && !fromCache)) return;
+          lastKey = key;
+          lastFromCache = fromCache;
+          cb(data, { pending: snap.metadata.hasPendingWrites, fromCache });
+        },
         (e) => {
           lastError = e.message;
           emitStatus();
@@ -269,9 +401,29 @@ async function createFirebaseBackend() {
       const s = await F.getDoc(ref("content", id));
       return s.exists() ? s.data() : null;
     },
+    // 一定要從雲端讀（離線時會失敗），匯入 AI 建議這種「改之前要先看最新內容」的動作用
+    async getContentFromServer(id) {
+      const s = await F.getDocFromServer(ref("content", id));
+      return s.exists() ? s.data() : null;
+    },
     getAllContent: () => docsToMap("content"),
+    // 每頁的版本紀錄
+    putVersion(pageId, v) {
+      const id = `${safe(pageId)}__${v.at}`;
+      return track(F.setDoc(ref("versions", id), { ...v, id, pageId }));
+    },
+    async listVersions(pageId) {
+      const snap = await F.getDocs(F.query(col("versions"), F.where("pageId", "==", pageId)));
+      return snap.docs.map((d) => d.data()).sort((a, b) => b.at - a.at);
+    },
+    removeVersion(id) {
+      return track(F.deleteDoc(ref("versions", safe(id))));
+    },
     putFile(id, val) {
       return track(F.setDoc(ref("files", safe(id)), val));
+    },
+    removeFile(id) {
+      return track(F.deleteDoc(ref("files", safe(id))));
     },
     async getFile(id) {
       const s = await F.getDoc(ref("files", safe(id)));
@@ -315,6 +467,7 @@ async function createFirebaseBackend() {
 
 export const cloudConfigured = !!(firebaseConfig && firebaseConfig.apiKey) && import.meta.env.VITE_LOCAL !== "1"; // VITE_LOCAL=1：測試用本機模式
 export const store = cloudConfigured ? await createFirebaseBackend() : createLocalBackend();
+if (import.meta.env.VITE_LOCAL === "1") window.__store = store; // 只有測試用的本機版本才有
 
 /* ---------- 備份：匯出 / 匯入 ---------- */
 export async function exportAll(pages) {
@@ -386,6 +539,44 @@ export async function uploadImage(file) {
   fileCache.set(id, Promise.resolve(val.data));
   store.putFile(id, { ...val, name: file.name, savedAt: Date.now() }).catch(() => {});
   return "nf://" + id;
+}
+
+/* ---------- 單筆資料的大小上限（Firestore 每筆約 1MB；中文一個字佔 3 個位元組） ---------- */
+export const byteSize = (str) => new Blob([str || ""]).size;
+const warned = new Set();
+export function warnIfLarge(id, body, what = "這一頁") {
+  const n = byteSize(body);
+  if (n > 1_040_000) {
+    if (!warned.has(id + ":over")) alert(`${what}的內容已經超過上限（約 1MB），這次的修改存不進雲端。請把一部分內容搬到新的子頁面。`);
+    warned.add(id + ":over");
+    return "over";
+  }
+  if (n > 850_000 && !warned.has(id)) {
+    warned.add(id);
+    alert(`${what}的內容快到上限了（目前約 ${Math.round(n / 1024)}KB，上限約 1MB）。建議把一部分內容拆成子頁面。`);
+  }
+  return n > 850_000 ? "near" : "ok";
+}
+
+/* ---------- 清掉這台裝置上的所有筆記資料（登出時可選） ---------- */
+export async function clearDeviceStorage() {
+  try {
+    for (const k of Object.keys(localStorage)) if (k.startsWith("notes-") || k.startsWith("prod-schedule")) localStorage.removeItem(k);
+  } catch {}
+  try {
+    sessionStorage.clear();
+  } catch {}
+  // 筆記的離線快取（Firebase）和本機試用資料
+  const del = (name) =>
+    new Promise((res) => {
+      const r = indexedDB.deleteDatabase(name);
+      r.onsuccess = r.onerror = r.onblocked = () => res();
+    });
+  try {
+    const list = indexedDB.databases ? await indexedDB.databases() : [];
+    for (const d of list) if (d.name && (d.name.startsWith("firestore/") || d.name.includes("notes-local") || d.name.startsWith("firebase"))) await del(d.name);
+  } catch {}
+  await del(LOCAL_DB);
 }
 
 /* ---------- 雲端模式下，把之前本機試用的資料搬上去 ---------- */

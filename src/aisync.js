@@ -86,7 +86,12 @@ export function syncedRoots(pages, byId) {
     for (let q = byId[p.parentId], i = 0; q && i < 50; q = byId[q.parentId], i++) if (q.aiSync) return true;
     return false;
   };
-  return pages.filter((p) => p.aiSync && !p.trashed && !isUnderSynced(p));
+  // 自己或任何一層上層在垃圾桶裡 → 不同步
+  const inTrash = (p) => {
+    for (let q = p, i = 0; q && i < 50; q = byId[q.parentId], i++) if (q.trashed) return true;
+    return false;
+  };
+  return pages.filter((p) => p.aiSync && !inTrash(p) && !isUnderSynced(p));
 }
 export function syncedAncestor(page, byId) {
   for (let q = byId[page.parentId], i = 0; q && i < 50; q = byId[q.parentId], i++) if (q.aiSync) return q;
@@ -157,6 +162,7 @@ note: 一句話說明這筆建議在做什麼
 \`\`\`
 
   標題底下寫著「（尚未填寫）」的段落是空的：請用「插在這段後面」，原文寫那個標題就好
+  原文要一字不差（標點也要一樣），而且要抄得夠長，讓它在那一頁只出現一次；出現好幾次的話不會自動套用
 - INDEX.md 標示「自動更新」的頁面：你在它（或它底下）新增頁面、補充、只改某幾段，會**直接生效**，不會等我確認，請更謹慎；整頁改寫還是會等我確認
 - 不要修改收件匣以外的檔案
 `;
@@ -285,7 +291,7 @@ async function doSync({ pages, byId, kids: allKids }, { onStatus } = {}) {
       : "";
     const bundle = await buildBundle(
       p,
-      { byId, kids, withChildren: false, withLinked: true, path, extra, linkedRef: (q) => (dirOf.has(q.id) ? rel(dirRel, dirOf.get(q.id)) : false) },
+      { byId, kids, withChildren: false, withLinked: true, path, extra, embedOk: (id) => dirOf.has(id), linkedRef: (q) => (dirOf.has(q.id) ? rel(dirRel, dirOf.get(q.id)) : false) },
       { reuseBoard: (name, hash) => state.boards[dir + "images/" + name] === hash && remote.has(dir + "images/" + name) },
     );
     desired.set(dir + "README.md", { bytes: enc(bundle.md) });
