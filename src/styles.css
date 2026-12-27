@@ -725,3 +725,32 @@ a { color: inherit; text-decoration: none; }
 .ctx-row .ic { flex: none; width: 17px; height: 17px; color: var(--ink2); }
 .ctx-row.danger, .ctx-row.danger .ic { color: var(--danger); }
 .trow.ctx, .srow.ctx { background: var(--on); }
+
+/* ---------- 討論：參考範圍、附圖 ---------- */
+.dc-scope { display: flex; align-items: center; gap: 8px; padding: 0 12px 8px; font-size: 12.5px; color: var(--muted); }
+.dc-scope { position: relative; } .dc-scope > span { flex: none; }
+.dc-write.over { outline: 2px dashed var(--accent); outline-offset: -5px; }
+.dc-send { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.dc-thumbs { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.dc-thumb { position: relative; width: 62px; height: 62px; }
+.dc-thumb img { width: 100%; height: 100%; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); box-sizing: border-box; }
+.dc-thumb button { position: absolute; top: -7px; right: -7px; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%; background: #2f3437; color: #fff; font-size: 11px; cursor: pointer; }
+.dc-pic { display: block; padding: 0; margin: 4px 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #fff; cursor: zoom-in; max-width: 100%; }
+.dc-pic img { display: block; max-width: 100%; max-height: 260px; }
+.dc-nopic { display: inline-block; font-size: 12.5px; color: var(--muted); background: var(--hover); border-radius: 6px; padding: 5px 9px; margin: 2px 0; }
+.dc-view { position: fixed; inset: 0; z-index: 200; display: grid; place-items: center; padding: 24px; background: rgba(15, 17, 19, 0.86); cursor: zoom-out; }
+.dc-view img { max-width: 100%; max-height: calc(100vh - 48px); min-width: min(320px, 80vw); object-fit: contain; background: #fff; border-radius: 6px; }
+.dc-viewx { position: absolute; top: 14px; right: 16px; width: 38px; height: 38px; border: 0; border-radius: 50%; background: rgba(255, 255, 255, 0.16); color: #fff; font-size: 16px; cursor: pointer; }
+.dc-scopebtn { font: inherit; font-size: 13px; flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; text-align: left; padding: 6px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--ink); cursor: pointer; }
+.dc-scopebtn span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dc-scopebtn i { font-style: normal; color: var(--muted); }
+.pop.dc-refs { left: 12px; right: 12px; top: calc(100% - 4px); padding: 6px; color: var(--ink); }
+.dc-reflist { max-height: min(52vh, 420px); overflow-y: auto; }
+.dc-refsec { font-size: 12px; color: var(--muted); padding: 9px 8px 3px; }
+.dc-ref-row { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 8px; border-radius: 6px; font-size: 14px; cursor: pointer; }
+.dc-ref-row:hover { background: var(--hover); }
+.dc-ref-row.fixed { cursor: default; background: none; }
+.dc-ref-row input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.dc-ref-row .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dc-ref-row small { color: var(--muted); font-size: 12px; }
+.dc-reffoot { display: flex; align-items: center; gap: 4px; border-top: 1px solid var(--line); margin-top: 5px; padding-top: 6px; }

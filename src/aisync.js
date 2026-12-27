@@ -331,7 +331,7 @@ async function doSync({ pages, byId, kids: allKids }, { onStatus } = {}) {
   // 沒有在同步的頁面：討論留言也一起拿掉（先備份）；重新同步的頁面把留言放回去
   const talk = await syncDiscuss({ remote, branch, synced: (id) => dirOf.has(id), parked: state.parked });
   newState.parked = talk.parked;
-  talk.adds.forEach((f) => desired.set(f.path, { bytes: enc(f.text) }));
+  talk.adds.forEach((f) => desired.set(f.path, { bytes: f.bytes || enc(f.text) }));
 
   // 2. 找出有變的檔案、要刪掉的檔案（只管 pages/ 和自動產生的那幾個檔案）
   const entries = [];

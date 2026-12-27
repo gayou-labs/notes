@@ -1,12 +1,13 @@
 // 頁面旁邊的「討論」欄：幾個 AI 和你針對這一頁留言、互相回應、最後總結
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { store } from "./store.js";
 import { getConfig, isConfigured } from "./aisync.js";
 import { refreshInbox, isSynced } from "./inbox.js";
-import { useDiscuss, postComment, deleteComment, endDiscussion, readEnded, promptFor } from "./discuss.js";
+import { useDiscuss, postComment, deleteComment, endDiscussion, readEnded, promptFor, preparePicture, findImage, loadImage } from "./discuss.js";
 import { findByText, jumpTo } from "./changes.js";
-import { titleOf } from "./registry.js";
-import { Md } from "./Md.jsx";
+import { titleOf, iconOf } from "./registry.js";
+import { Md, MdImage } from "./Md.jsx";
 
 const SEEN = "notes-discuss-seen";
 const seenMap = () => {
@@ -47,6 +48,112 @@ export function DiscussButton({ page, open, onClick }) {
   );
 }
 
+// 參考範圍：可以勾選請 AI 一起看的頁面（母頁面、同一層、底下的子頁面；沒同步給 AI 的不列）
+function refGroups(page, ctx) {
+  const ok = (p) => p.type !== "folder" && isSynced(p);
+  const item = (role, depth = 0) => (p) => ({ id: p.id, title: titleOf(p), icon: iconOf(p), role, depth });
+  const parent = page.parentId ? ctx.byId[page.parentId] : null;
+  const below = [];
+  const walk = (id, d) => d < 6 && ctx.kids(id).forEach((c) => (ok(c) && below.push(item("子頁面", d)(c)), walk(c.id, d + 1)));
+  walk(page.id, 0);
+  return [
+    { name: "母頁面", items: parent && ok(parent) ? [item("母頁面")(parent)] : [] },
+    { name: "底下的子頁面", items: below },
+    { name: "同一層的頁面", items: parent ? ctx.kids(parent.id).filter((p) => p.id !== page.id && ok(p)).map(item("同一層的頁面")) : [] },
+  ].filter((g) => g.items.length);
+}
+function RefPicker({ page, groups, refs }) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const key = (e) => e.key === "Escape" && (e.stopPropagation(), setOpen(false));
+    window.addEventListener("keydown", key, true);
+    return () => window.removeEventListener("keydown", key, true);
+  }, [open]);
+  const all = groups.flatMap((g) => g.items.map((i) => i.id));
+  const on = new Set(refs.map((r) => r.id));
+  const save = (ids) => store.putPage({ id: page.id, discussRefs: ids }).catch(() => {});
+  const flip = (id) => save(all.filter((x) => (x === id ? !on.has(x) : on.has(x))));
+  return (
+    <div className="dc-scope">
+      <span>參考範圍</span>
+      <button className="dc-scopebtn" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span>{refs.length === 0 ? "只看這一頁" : refs.length === 1 ? `這一頁＋「${refs[0].title}」` : `這一頁＋其他 ${refs.length} 頁`}</span>
+        <i aria-hidden>▾</i>
+      </button>
+      {open && (
+        <>
+          <div className="pop-scrim" onClick={() => setOpen(false)} />
+          <div className="pop dc-refs">
+            <div className="dc-reflist">
+              <label className="dc-ref-row fixed">
+                <input type="checkbox" checked disabled />
+                <span className="pi">{iconOf(page)}</span>
+                <span className="t">{titleOf(page)}</span>
+                <small>目前這一頁</small>
+              </label>
+              {groups.map((g) => (
+                <div key={g.name}>
+                  <div className="dc-refsec">{g.name}</div>
+                  {g.items.map((i) => (
+                    <label key={i.id} className="dc-ref-row" style={{ paddingLeft: 8 + i.depth * 16 }}>
+                      <input type="checkbox" checked={on.has(i.id)} onChange={() => flip(i.id)} />
+                      <span className="pi">{i.icon}</span>
+                      <span className="t">{i.title}</span>
+                    </label>
+                  ))}
+                </div>
+              ))}
+            </div>
+            <div className="dc-reffoot">
+              <button className="btn sm ghost" disabled={on.size === all.length} onClick={() => save(all)}>全選</button>
+              <button className="btn sm ghost" disabled={!on.size} onClick={() => save([])}>只看這一頁</button>
+              <span className="grow" />
+              <button className="btn sm" onClick={() => setOpen(false)}>完成</button>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function Picture({ img, alt, name }) {
+  const [url, setUrl] = useState("");
+  const [bad, setBad] = useState(false);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!img) return;
+    let live = true;
+    setBad(false);
+    loadImage(img).then((u) => live && setUrl(u), () => live && setBad(true));
+    return () => (live = false);
+  }, [img?.sha]);
+  useEffect(() => {
+    if (!open) return;
+    const key = (e) => e.key === "Escape" && (e.stopPropagation(), setOpen(false));
+    window.addEventListener("keydown", key, true);
+    return () => window.removeEventListener("keydown", key, true);
+  }, [open]);
+  if (!img || bad) return <span className="dc-nopic">{bad ? "圖片讀取失敗" : "找不到圖片"}：{name.split("/").pop()}</span>;
+  if (!url) return <span className="dc-nopic">圖片讀取中…</span>;
+  return (
+    <>
+      <button className="dc-pic" title="看大圖" onClick={() => setOpen(true)}>
+        <img src={url} alt={alt || "附圖"} onError={() => setBad(true)} />
+      </button>
+      {open &&
+        createPortal(
+          <div className="dc-view" role="dialog" aria-label="看大圖" onClick={() => setOpen(false)}>
+            <img src={url} alt={alt || "附圖"} />
+            <button className="dc-viewx" title="關閉">✕</button>
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+}
+
 export function DiscussPanel({ page, ctx, onClose }) {
   const dis = useDiscuss();
   const list = dis.byPage[page.id] || [];
@@ -54,11 +161,16 @@ export function DiscussPanel({ page, ctx, onClose }) {
   const [busy, setBusy] = useState("");
   const [err, setErr] = useState("");
   const [copied, setCopied] = useState("");
-  const [d, setD] = useState(() => drafts.get(page.id) || { text: "", quote: "", replyTo: null });
+  const [d, setD] = useState(() => drafts.get(page.id) || { text: "", quote: "", replyTo: null, pics: [] });
   const [picked, setPicked] = useState("");
   const [flash, setFlash] = useState("");
   const [confirmEnd, setConfirmEnd] = useState(false);
   const input = useRef(null);
+  const fileInput = useRef(null);
+  const [over, setOver] = useState(false);
+  const groups = refGroups(page, ctx);
+  const refs = groups.flatMap((g) => g.items).filter((i) => (page.discussRefs || []).includes(i.id));
+  const picture = (src, alt) => <Picture key={src} img={findImage(dis.images, page.id, src)} alt={alt} name={src} />;
   const body = useRef(null);
   const ready = isConfigured();
   const synced = isSynced(page);
@@ -82,6 +194,24 @@ export function DiscussPanel({ page, ctx, onClose }) {
       setBusy("");
     }
   };
+
+  const MAX = 6;
+  const addPics = (files) => {
+    const list = [...files].filter((f) => f.type.startsWith("image/"));
+    if (!list.length) return false;
+    run("pic", async () => {
+      for (const f of list) {
+        if ((drafts.get(page.id)?.pics?.length || 0) >= MAX) throw new Error(`一則留言最多附 ${MAX} 張圖片`);
+        const pic = await preparePicture(f);
+        const cur = drafts.get(page.id) || { text: "", quote: "", replyTo: null, pics: [] };
+        const n = { ...cur, pics: [...cur.pics, pic] };
+        drafts.set(page.id, n);
+        setD(n);
+      }
+    });
+    return true;
+  };
+  const canSend = (d.text.trim() || d.pics.length > 0) && !busy;
 
   // 開著的時候每 45 秒看一次有沒有新留言
   useEffect(() => {
@@ -110,7 +240,7 @@ export function DiscussPanel({ page, ctx, onClose }) {
   }, []);
 
   const copy = async (step) => {
-    const text = promptFor(step, { title: titleOf(page), pageId: page.id, repo: getConfig().repo });
+    const text = promptFor(step, { title: titleOf(page), pageId: page.id, repo: getConfig().repo, refs });
     try {
       await navigator.clipboard.writeText(text);
       setCopied(step);
@@ -121,8 +251,8 @@ export function DiscussPanel({ page, ctx, onClose }) {
   };
   const send = () =>
     run("send", async () => {
-      await postComment(page.id, d.text, { quote: d.quote, replyTo: d.replyTo?.name || "" });
-      put({ text: "", quote: "", replyTo: null });
+      await postComment(page.id, d.text, { quote: d.quote, replyTo: d.replyTo?.name || "", pics: d.pics });
+      put({ text: "", quote: "", replyTo: null, pics: [] });
       setTimeout(() => body.current?.scrollTo({ top: 1e9, behavior: "smooth" }), 60);
     });
   const goQuote = async (c) => {
@@ -174,6 +304,7 @@ export function DiscussPanel({ page, ctx, onClose }) {
         </div>
       ) : (
         <>
+          {groups.length > 0 && <RefPicker page={page} groups={groups} refs={refs} />}
           <div className="dc-steps">
             {STEPS.map((s, i) => (
               <button key={s.id} className={"dc-step" + (next === s.id ? " next" : "")} title={s.tip} onClick={() => copy(s.id)}>
@@ -185,6 +316,7 @@ export function DiscussPanel({ page, ctx, onClose }) {
           </div>
           {copied && <p className="dc-tip">{STEPS.find((s) => s.id === copied).tip}。</p>}
 
+          <MdImage.Provider value={picture}>
           <div className="rp-body dc-body" ref={body}>
             {list.length === 0 && (
               <div className="dc-empty">
@@ -207,7 +339,7 @@ export function DiscussPanel({ page, ctx, onClose }) {
                   )}
                   {target && (
                     <button className="dc-ref" onClick={() => goComment(target.name)}>
-                      ↩ 回應 {target.from}：{target.body.replace(/[#*>`\n-]+/g, " ").trim().slice(0, 28)}…
+                      ↩ 回應 {target.from}：{target.body.replace(/!\[[^\]]*\]\([^)]*\)/g, "〔圖片〕").replace(/[#*>`\n-]+/g, " ").trim().slice(0, 28)}…
                     </button>
                   )}
                   {c.quote && (
@@ -252,8 +384,17 @@ export function DiscussPanel({ page, ctx, onClose }) {
             )}
           </div>
 
+          </MdImage.Provider>
           {(err || dis.error) && <p className="err-text dc-err">{err || dis.error}</p>}
-          <div className="dc-write">
+          <div
+            className={"dc-write" + (over ? " over" : "")}
+            onDragOver={(e) => [...e.dataTransfer.types].includes("Files") && (e.preventDefault(), setOver(true))}
+            onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget) && setOver(false)}
+            onDrop={(e) => {
+              setOver(false);
+              if (e.dataTransfer.files.length) (e.preventDefault(), addPics(e.dataTransfer.files) || setErr("只能附圖片檔"));
+            }}
+          >
             {d.replyTo && (
               <div className="dc-chip">
                 ↩ 回覆 {d.replyTo.from}
@@ -272,17 +413,37 @@ export function DiscussPanel({ page, ctx, onClose }) {
                 </button>
               )
             )}
+            {(d.pics.length > 0 || busy === "pic") && (
+              <div className="dc-thumbs">
+                {d.pics.map((p) => (
+                  <div key={p.id} className="dc-thumb">
+                    <img src={p.url} alt="要附上的圖片" />
+                    <button title="移除這張圖" disabled={busy === "send"} onClick={() => put({ pics: d.pics.filter((x) => x.id !== p.id) })}>✕</button>
+                  </div>
+                ))}
+                {busy === "pic" && <span className="muted sm">處理中…</span>}
+              </div>
+            )}
             <textarea
               ref={input}
               rows={2}
               value={d.text}
-              placeholder="寫下你的想法，AI 也看得到"
+              placeholder="寫下你的想法，也可以貼上截圖"
+              onPaste={(e) => e.clipboardData.files.length && addPics(e.clipboardData.files) && e.preventDefault()}
               onChange={(e) => put({ text: e.target.value })}
-              onKeyDown={(e) => e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing && d.text.trim() && !busy && send()}
+              onKeyDown={(e) => e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing && canSend && send()}
             />
-            <button className="btn sm primary" disabled={!d.text.trim() || !!busy} onClick={send} title="Ctrl+Enter">
+            <div className="dc-send">
+            <input ref={fileInput} type="file" accept="image/*" multiple hidden onChange={(e) => (addPics(e.target.files), (e.target.value = ""))} />
+            <button className="ibtn" title="附圖片" aria-label="附圖片" disabled={!!busy} onClick={() => fileInput.current.click()}>
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="M4 5h16v14H4zM4 16l4.5-4.5 4 4 2.5-2.5 5 5M15.5 9.5h.01" />
+              </svg>
+            </button>
+            <button className="btn sm primary" disabled={!canSend} onClick={send} title="Ctrl+Enter">
               {busy === "send" ? "送出中…" : "送出"}
             </button>
+            </div>
           </div>
         </>
       )}

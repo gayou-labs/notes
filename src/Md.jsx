@@ -1,8 +1,11 @@
 // 把留言裡的 Markdown 畫出來。只產生固定的幾種元素、不塞 HTML，AI 寫什麼都不會變成程式執行。
+import { createContext, useContext } from "react";
+export const MdImage = createContext(null); // (src, alt) => 圖片元件
 const URLS = /^https?:\/\//i;
 export function Inline({ text }) {
+  const image = useContext(MdImage);
   const out = [];
-  const re = /(`[^`\n]+`)|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|\[([^\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()（）「」，。、；]+)|(?<![\w*])\*([^*\s][^*\n]*)\*(?!\w)/g;
+  const re = /(`[^`\n]+`)|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|\[([^\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()（）「」，。、；]+)|(?<![\w*])\*([^*\s][^*\n]*)\*(?!\w)|!\[([^\]\n]*)\]\(<?([^)>\n]+?)>?\)/g;
   let last = 0;
   let m;
   while ((m = re.exec(text))) {
@@ -13,7 +16,11 @@ export function Inline({ text }) {
     else if (m[3]) out.push(<s key={k}>{m[3]}</s>);
     else if (m[4]) out.push(URLS.test(m[5]) ? <a key={k} href={m[5]} target="_blank" rel="noreferrer noopener">{m[4]}</a> : m[4]);
     else if (m[6]) out.push(<a key={k} href={m[6]} target="_blank" rel="noreferrer noopener">{m[6]}</a>);
-    else out.push(<i key={k}>{m[7]}</i>);
+    else if (m[9]) {
+      // 外部圖片不自動載入（載入就會讓對方網站知道你打開了），只給連結
+      if (URLS.test(m[9])) out.push(<a key={k} href={m[9]} target="_blank" rel="noreferrer noopener">🖼 {m[8] || "圖片連結"}</a>);
+      else out.push(<span key={k}>{image ? image(m[9], m[8]) : `〔圖片${m[8] ? "：" + m[8] : ""}〕`}</span>);
+    } else out.push(<i key={k}>{m[7]}</i>);
     last = re.lastIndex;
   }
   if (last < text.length) out.push(text.slice(last));
