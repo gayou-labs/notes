@@ -15,6 +15,7 @@ import {
   currentMarkdown,
   proposedMarkdown,
   previewHunks,
+  startReview,
 } from "./inbox.js";
 
 const TYPE_NAME = { doc: "文件", mindmap: "心智圖" };
@@ -211,6 +212,13 @@ function ItemCard({ it, ctx, onDone }) {
       const page = await importItem(it, { targetId, asNew: true });
       if (page) onDone(page);
     }, "匯入中…");
+  // 在頁面上審閱：打開那一頁，一處一處接受或拒絕
+  const doReview = () =>
+    run(async () => {
+      const p = await startReview(it, targetId);
+      location.hash = "#/p/" + p.id;
+    }, "準備中…");
+  const canReview = !isNew && ["edit", "append", "replace"].includes(it.action) && target?.type === "doc" && (it.action !== "edit" || okCount > 0);
   const doSkip = () => {
     if (it.restored && !confirm("略過後這筆建議就會刪掉，不能再匯入。確定嗎？")) return;
     run(() => skipItem(it), "略過中…");
@@ -346,6 +354,11 @@ function ItemCard({ it, ctx, onDone }) {
         <button className="btn sm ghost" disabled={!!busy} onClick={doSkip}>
           略過
         </button>
+        {canReview && (
+          <button className="btn sm" disabled={!!busy} onClick={doReview} title="打開那一頁，像編輯建議一樣一處一處接受或拒絕">
+            在頁面上審閱
+          </button>
+        )}
         {!isNew && it.action && it.action !== "edit" && (
           <button className="btn sm" disabled={!!busy || !target || target.type === "board" || target.type === "folder"} onClick={doAsNew} title="不改原本的頁面，把建議存成它底下的新頁面">
             存成新頁面

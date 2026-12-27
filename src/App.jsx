@@ -19,7 +19,7 @@ import { VersionsPanel } from "./Versions.jsx";
 import { linesOf } from "./lines.js";
 import { pageToMarkdown, pageToZip, planTemplate } from "./md.js";
 import * as ai from "./aisync.js";
-import { useInbox, refreshInbox, clearAutoNote, autoScope, retryAuto, isSynced } from "./inbox.js";
+import { useInbox, refreshInbox, clearAutoNote, autoScope, retryAuto, isSynced, endReview, startReview, resolvePage } from "./inbox.js";
 import { newVer } from "./merge.js";
 import { reloadOnce } from "./reload.js";
 
@@ -54,6 +54,7 @@ const lazyRetry = (f) => lazy(() => f().catch((e) => (reloadOnce() ? new Promise
 const Board = lazyRetry(() => import("./Board.jsx"));
 const MindMap = lazyRetry(() => import("./MindMap.jsx"));
 const InboxView = lazyRetry(() => import("./Inbox.jsx"));
+const ReviewView = lazyRetry(() => import("./Review.jsx"));
 const GraphView = lazyRetry(() => import("./Links.jsx").then((m) => ({ default: m.GraphView })));
 
 const EMOJIS = "📝 📒 📓 📔 📕 📗 📘 📙 📚 📄 📋 📌 📎 🗂️ 🗓️ 📅 ⏰ ✅ ☑️ ⭐ 💡 🔖 🏷️ 🧠 💬 🎯 🚀 🛠️ 🔧 ⚙️ 💻 🖥️ 📱 🎨 🖌️ ✏️ 🖍️ 📷 🎬 🎵 🍀 🌱 🌸 🔥 💧 ☀️ 🌙 ❤️ 🧡 💛 💚 💙 💜 🖤 🏠 ✈️ 🍳 ☕ 🐱 🐶".split(" ");
@@ -746,6 +747,25 @@ function FolderTrashDialog({ page, ctx, onClose }) {
 
 function PageViewInner({ page, ctx }) {
   const { updatePage, kids, touch, theme, pages, isGone } = ctx;
+  // 正在審閱 AI 建議：用審閱畫面取代編輯器
+  const inbox = useInbox();
+  const rv = inbox.review?.pageId === page.id ? inbox.review : null;
+  const rvItem = rv && inbox.items.find((x) => x.key === rv.key);
+  useEffect(() => {
+    if (rv && !rvItem) endReview();
+  }, [rv, rvItem]);
+  // 這一頁有等著審閱的 AI 建議
+  const waiting = inbox.items.filter((it) => ["edit", "append", "replace"].includes(it.action) && (it.targetId || resolvePage(it.target)?.id) === page.id);
+  const [rvErr, setRvErr] = useState("");
+  const reviewFirst = async () => {
+    setRvErr("");
+    window.dispatchEvent(new Event("flush-now"));
+    try {
+      await startReview(waiting[0], page.id);
+    } catch (e) {
+      setRvErr(e.message || String(e));
+    }
+  };
   const sub = kids(page.id);
   const backlinks = pages.filter((p) => p.id !== page.id && (p.links || []).includes(page.id) && !isGone(p));
   const onTextChange = () => touchPage(page.id);
@@ -788,8 +808,20 @@ function PageViewInner({ page, ctx }) {
         <TitleInput page={page} ctx={ctx} />
       </div>
       <ConflictBanner page={page} ctx={ctx} />
-      <Editor pageId={page.id} theme={theme} onTextChange={onTextChange} />
+      {rv && rvItem ? (
+        <Suspense fallback={<div className="loading">載入中…</div>}>
+          <ReviewView page={page} item={rvItem} review={rv} />
+        </Suspense>
+      ) : (
+        <Editor pageId={page.id} theme={theme} onTextChange={onTextChange} />
+      )}
+      {rvErr && <p className="err-text">{rvErr}</p>}
       <div className="page-chips">
+        {!rv && waiting.length > 0 && (
+          <button className="bl-chip rv-chip-btn" onClick={reviewFirst} title="在這一頁上一處一處接受或拒絕">
+            🤖 {waiting.length} 筆 AI 建議待審閱
+          </button>
+        )}
         {history.length > 0 && (
           <button className={"bl-chip" + (ctx.histOpen ? " on" : "")} onClick={() => ctx.setHistOpen(!ctx.histOpen)} title="這一頁的 AI 修改紀錄">
             🤖 AI 修改 {history.length} 次

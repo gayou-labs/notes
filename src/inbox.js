@@ -10,7 +10,7 @@ const INBOX = BASE + "inbox/";
 const LOG_KEY = "ai-inbox-log";
 
 /* ---------- 共用的小狀態（側邊欄數字、收件匣畫面都讀這裡） ---------- */
-let state = { items: [], loading: false, error: "", checkedAt: 0, autoNote: null };
+let state = { items: [], loading: false, error: "", checkedAt: 0, autoNote: null, review: null };
 const subs = new Set();
 const set = (patch) => {
   state = { ...state, ...patch };
@@ -756,6 +756,55 @@ export function compactDiff(diff, ctx = 1) {
 }
 
 // opts: { targetId, parentId }（你在畫面上選的頁面）
+/* ---------- 在頁面上審閱（像 Notion 的編輯建議：一處一處接受或拒絕） ---------- */
+// 開始審閱：記住是哪一筆建議、哪一頁、審閱開始時頁面的版本
+export async function startReview(it, targetId) {
+  const page = getPage(targetId);
+  if (!page || page.type !== "doc") throw new Error("只有文件可以在頁面上審閱");
+  const cur = await readCurrent(page.id);
+  const old = parseBlocks(cur.body);
+  let proposed;
+  let results = null;
+  if (it.action === "edit") {
+    const r = await applyHunks(old, it.hunks);
+    proposed = r.blocks;
+    results = r.results;
+    if (!results.some((x) => x.ok)) throw new Error("每一處的原文都找不到，沒有東西可以審閱");
+  } else if (it.action === "append") proposed = [...old, ...(await mdToBlocks(it.body))];
+  else if (it.action === "replace") proposed = await mdToBlocks(it.body);
+  else throw new Error("這種建議不能在頁面上審閱");
+  set({ review: { key: it.key, pageId: page.id, ver: cur.ver, old, proposed, results } });
+  return page;
+}
+export const endReview = () => set({ review: null });
+
+// 審閱完成：只套用接受的部分
+export async function finishReview(it, finalBlocks, accepted) {
+  const rv = state.review;
+  if (!rv) return;
+  const page = getPage(rv.pageId);
+  if (!accepted) {
+    await removeRemote(it, "審閱後全部不接受").catch(() => {});
+    drop(it.key);
+    endReview();
+    return page;
+  }
+  const cur = await readCurrent(page.id);
+  if (cur.ver !== rv.ver) throw new Error("審閱的時候，這一頁被改過了（可能是另一台裝置）。請按「取消審閱」，再重新審閱一次");
+  const logId = uid16();
+  if (new Blob([cur.body]).size >= 1_000_000) throw new Error("這一頁太大，沒辦法先留備份，這次先不套用");
+  await store.putKV("ai-undo-" + logId, cur.body);
+  await putBody(page.id, JSON.stringify(finalBlocks), cur.ver);
+  const links = linkedIds(finalBlocks);
+  if (links.join() !== (page.links || []).join()) actions.updatePage(page.id, { links });
+  actions.updatePage(page.id, {});
+  await addLog({ id: logId, at: Date.now(), from: it.from, action: it.action === "replace" ? "replace" : "edit", type: "doc", note: it.note, raw: it.raw, targetId: page.id, pageId: page.id, title: titleOf(page), hasBackup: true, count: accepted, reviewed: true });
+  await removeRemote(it, "審閱後套用").catch(() => {});
+  drop(it.key);
+  endReview();
+  return page;
+}
+
 export async function importItem(it, { targetId, parentId, asNew = false, _orig = null, auto = false, skipRemote = false } = {}) {
   const logBase = { id: uid16(), at: Date.now(), from: it.from, action: it.action, type: it.type, note: it.note, raw: it.raw, targetId, parentId, auto };
   const removeRemote = skipRemote ? async () => {} : removeRemoteReal;

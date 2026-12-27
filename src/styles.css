@@ -567,3 +567,48 @@ a { color: inherit; text-decoration: none; }
 .folder-del .btn { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; padding: 10px 12px; height: auto; }
 .folder-del .btn.danger { color: var(--danger); }
 .g-node.folder circle { fill: #c9a24a; }
+
+/* ---------- 在頁面上審閱 AI 建議 ---------- */
+.review { margin-top: 4px; padding: 0 54px 70px; }
+@media (max-width: 820px) { .review { padding: 0 20px 70px; } .rv-bar { margin: 0 -12px 14px; } .rv-kind { display: none; } .rv-unit { gap: 4px; } }
+.rv-bar { position: sticky; top: 0; z-index: 4; margin: 0 -8px 14px; padding: 10px 12px; border-radius: 10px; background: color-mix(in srgb, #3b82f6 10%, var(--bg)); border: 1px solid color-mix(in srgb, #3b82f6 30%, var(--line)); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.06); }
+.rv-title { font-size: 14px; }
+.rv-count { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+.rv-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
+.rv-actions .grow { flex: 1; }
+.rv-doc { font-size: 16px; line-height: 1.7; }
+.rv-b { padding: 2px 0; min-height: 1.7em; word-break: break-word; }
+.rv-h1 { font-size: 1.9em; font-weight: 700; margin-top: 0.6em; }
+.rv-h2 { font-size: 1.45em; font-weight: 700; margin-top: 0.5em; }
+.rv-h3 { font-size: 1.2em; font-weight: 600; margin-top: 0.4em; }
+.rv-li { display: flex; gap: 8px; }
+.rv-mark { flex: none; min-width: 1.2em; color: var(--muted); }
+.rv-code { font-family: ui-monospace, Consolas, monospace; font-size: 14px; background: var(--hover); padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; }
+.rv-special { color: var(--muted); }
+.rv-chip { padding: 0 6px; border-radius: 5px; background: var(--hover); font-size: 0.92em; }
+.rv-del { color: #B42318; text-decoration: line-through; text-decoration-color: rgba(180, 35, 24, 0.6); background: rgba(248, 81, 73, 0.1); }
+.rv-ins { color: #1F7A3A; text-decoration: underline; text-decoration-color: rgba(31, 122, 58, 0.55); text-underline-offset: 3px; background: rgba(46, 160, 67, 0.12); }
+[data-theme="dark"] .rv-del { color: #FF8A80; }
+[data-theme="dark"] .rv-ins { color: #6FD08C; }
+.rv-unit { position: relative; display: flex; align-items: flex-start; gap: 8px; margin: 2px -8px; padding: 2px 8px; border-left: 3px solid #3b82f6; border-radius: 0 6px 6px 0; background: color-mix(in srgb, #3b82f6 5%, transparent); }
+.rv-unit-body { flex: 1; min-width: 0; }
+.rv-unit-ctl { flex: none; display: flex; align-items: center; gap: 4px; padding-top: 3px; }
+.rv-kind { font-size: 11px; color: var(--muted); margin-right: 2px; }
+.rv-btn { width: 28px; height: 26px; border-radius: 7px; border: 1px solid var(--line); background: var(--bg); color: var(--muted); font-size: 14px; cursor: pointer; }
+.rv-btn.ok.on { background: #2EA043; border-color: #2EA043; color: #fff; }
+.rv-btn.ng.on { background: #B42318; border-color: #B42318; color: #fff; }
+/* 決定之後：接受的看起來像套用後的樣子，不接受的淡掉 */
+.rv-unit.yes { border-left-color: #2EA043; background: rgba(46, 160, 67, 0.06); }
+.rv-unit.yes .rv-del { display: none; }
+.rv-unit.yes .rv-ins { text-decoration: none; background: transparent; color: inherit; }
+.rv-unit.yes.k-del .rv-unit-body { opacity: 0.4; }
+.rv-unit.no { border-left-color: var(--line); background: transparent; }
+.rv-unit.no .rv-ins { display: none; }
+.rv-unit.no .rv-del { text-decoration: none; background: transparent; color: inherit; }
+.rv-unit.no.k-add .rv-unit-body { opacity: 0.35; }
+.rv-unit.no.k-add .rv-ins { display: inline; text-decoration: line-through; color: var(--muted); background: transparent; }
+@media (max-width: 560px) {
+  .rv-unit { flex-direction: column; gap: 2px; }
+  .rv-unit-ctl { align-self: flex-end; padding-top: 0; }
+}
+.rv-chip-btn { background: color-mix(in srgb, #3b82f6 14%, var(--bg)); border-color: color-mix(in srgb, #3b82f6 40%, var(--line)); color: var(--ink); font-weight: 500; }
