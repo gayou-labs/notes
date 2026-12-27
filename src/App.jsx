@@ -1,4 +1,5 @@
-import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Component, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   store,
   CHANNEL,
@@ -16,6 +17,7 @@ import { setPageIndex, actions, touchPage } from "./registry.js";
 import { BacklinksPanel } from "./Links.jsx";
 import { HistoryPanel, usePageHistory } from "./History.jsx";
 import { VersionsPanel } from "./Versions.jsx";
+import { duplicatePage } from "./duplicate.js";
 import { DiscussPanel, DiscussButton } from "./Discuss.jsx";
 import { linesOf } from "./lines.js";
 import { pageToMarkdown, pageToZip, planTemplate } from "./md.js";
@@ -434,13 +436,126 @@ function InboxRow({ route }) {
   );
 }
 
+/* ---------------- 頁面的右鍵選單 ---------------- */
+async function copyPage(page, ctx) {
+  try {
+    await duplicatePage(page, { kids: ctx.kids, title: titleOf(page) + "（副本）" });
+  } catch (e) {
+    alert(e.message || String(e));
+  }
+}
+const Row = ({ icon, onClick, children, danger }) => (
+  <button className={"mrow ctx-row" + (danger ? " danger" : "")} role="menuitem" onClick={onClick}>
+    <Icon name={icon} />
+    <span>{children}</span>
+  </button>
+);
+function PageContextMenu({ menu, ctx, route, onClose }) {
+  const { page, x, y } = menu;
+  const [mode, setMode] = useState("menu");
+  const [title, setTitle] = useState(page.title || "");
+  const [pos, setPos] = useState({ left: x, top: y });
+  const ref = useRef(null);
+  const { updatePage, createPage } = ctx;
+  // 超出畫面就往內收
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    setPos({ left: Math.max(8, Math.min(x, window.innerWidth - el.offsetWidth - 8)), top: Math.max(8, Math.min(y, window.innerHeight - el.offsetHeight - 8)) });
+    if (mode === "menu") el.querySelector("button")?.focus({ preventScroll: true });
+  }, [x, y, mode]);
+  const act = (f) => () => (onClose(), f());
+  const trash = () => {
+    if (page.type === "folder" && ctx.kids(page.id).length) return setMode("trash");
+    // 正在看的就是這一頁（或它底下的頁面）才跳走
+    let here = false;
+    for (let q = ctx.byId[route.id], i = 0; q && i < 50; q = ctx.byId[q.parentId], i++) if (q.id === page.id) here = true;
+    updatePage(page.id, { trashed: true, trashedAt: now() });
+    onClose();
+    if (here) go(page.parentId ? "p/" + page.parentId : "");
+  };
+  const rename = () => {
+    const t = title.trim();
+    if (t !== (page.title || "")) updatePage(page.id, { title: t });
+    onClose();
+  };
+  const key = (e) => {
+    if (e.key === "Escape") return e.preventDefault(), onClose();
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const bs = [...ref.current.querySelectorAll("button")];
+    const i = bs.indexOf(document.activeElement);
+    bs[(i + (e.key === "ArrowDown" ? 1 : -1) + bs.length) % bs.length]?.focus();
+  };
+  if (mode === "move") return createPortal(<MoveDialog page={page} ctx={ctx} onClose={onClose} />, document.body);
+  if (mode === "trash") return createPortal(<FolderTrashDialog page={page} ctx={ctx} stay={route.id !== page.id} onClose={onClose} />, document.body);
+  return createPortal(
+    <>
+      <div className="pop-scrim ctx-scrim" onPointerDown={() => (mode === "rename" ? rename() : onClose())} onContextMenu={(e) => (e.preventDefault(), onClose())} />
+      {mode === "rename" ? (
+        <div ref={ref} className="pop ctx-menu ctx-rename" style={pos}>
+          <input
+            className="field"
+            autoFocus
+            aria-label="頁面名稱"
+            placeholder="未命名"
+            value={title}
+            onFocus={(e) => e.target.select()}
+            onChange={(e) => setTitle(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Enter") rename();
+              if (e.key === "Escape") onClose();
+            }}
+          />
+        </div>
+      ) : (
+        <div ref={ref} className="pop ctx-menu" role="menu" style={pos} onKeyDown={key} onContextMenu={(e) => e.preventDefault()}>
+          <Row icon={page.favorite ? "star-on" : "star"} onClick={act(() => updatePage(page.id, { favorite: !page.favorite }))}>
+            {page.favorite ? "取消收藏" : "加入收藏"}
+          </Row>
+          <hr />
+          <Row icon="mind" onClick={act(() => createPage({ parentId: page.id, type: "mindmap" }))}>
+            新增子心智圖
+          </Row>
+          <Row icon="board" onClick={act(() => createPage({ parentId: page.id, type: "board" }))}>
+            新增子白板
+          </Row>
+          <hr />
+          <Row icon="copy" onClick={act(() => copyPage(page, ctx))}>
+            建立複本
+          </Row>
+          <Row icon="edit" onClick={() => setMode("rename")}>
+            重新命名
+          </Row>
+          <Row icon="move" onClick={() => setMode("move")}>
+            移動到…
+          </Row>
+          <Row icon="trash" danger onClick={trash}>
+            移到垃圾桶
+          </Row>
+        </div>
+      )}
+    </>,
+    document.body,
+  );
+}
+
 /* ---------------- 側邊欄 ---------------- */
 function Sidebar({ ctx, route, sync, onSearch, onClose }) {
   const { kids, pages, createPage, isGone } = ctx;
   const favs = pages.filter((p) => p.favorite && !isGone(p)).sort((a, b) => titleOf(a).localeCompare(titleOf(b)));
   const roots = kids(null);
+  const [menu, setMenu] = useState(null); // { page, x, y }
+  const onMenu = (e, page) => {
+    e.preventDefault();
+    const r = e.currentTarget.getBoundingClientRect();
+    // 鍵盤的選單鍵沒有滑鼠位置，改放在那一列下面
+    setMenu({ page, x: e.clientX || r.left + 24, y: e.clientY || r.bottom });
+  };
   return (
     <aside className="side">
+      {menu && <PageContextMenu key={menu.page.id + menu.x + menu.y} menu={menu} ctx={ctx} route={route} onClose={() => setMenu(null)} />}
       <div className="side-head">
         <div className="brand">筆記{CHANNEL === "preview" && <span className="tag-preview">預覽</span>}</div>
         <button className="ibtn" title="關閉側邊欄" onClick={onClose}>
@@ -464,7 +579,7 @@ function Sidebar({ ctx, route, sync, onSearch, onClose }) {
           <>
             <div className="sec">收藏</div>
             {favs.map((p) => (
-              <a key={p.id} className={"srow" + (route.id === p.id ? " on" : "")} href={"#/p/" + p.id}>
+              <a key={p.id} className={"srow" + (route.id === p.id ? " on" : "") + (menu?.page.id === p.id ? " ctx" : "")} href={"#/p/" + p.id} onContextMenu={(e) => onMenu(e, p)}>
                 <span className="pi">{iconOf(p)}</span>
                 <span className="pt">{titleOf(p)}</span>
               </a>
@@ -488,7 +603,7 @@ function Sidebar({ ctx, route, sync, onSearch, onClose }) {
             </button>
           </span>
         </div>
-        <Tree parentId={null} depth={0} ctx={ctx} route={route} />
+        <Tree parentId={null} depth={0} ctx={ctx} route={route} onMenu={onMenu} menuId={menu?.page.id} />
         {roots.length === 0 && <div className="side-empty">還沒有頁面，按上面的 ＋ 新增</div>}
       </div>
       <div className="side-foot">
@@ -507,7 +622,7 @@ function Sidebar({ ctx, route, sync, onSearch, onClose }) {
 }
 
 let dragId = null;
-function Tree({ parentId, depth, ctx, route }) {
+function Tree({ parentId, depth, ctx, route, onMenu, menuId }) {
   const { kids, expandedSet, setExpanded, createPage, updatePage, byId } = ctx;
   const [drop, setDrop] = useState(null); // {id, pos}
   const list = kids(parentId);
@@ -543,7 +658,8 @@ function Tree({ parentId, depth, ctx, route }) {
     return (
       <div key={p.id}>
         <div
-          className={"trow" + (route.id === p.id ? " on" : "") + (d ? " drop-" + d : "")}
+          className={"trow" + (route.id === p.id ? " on" : "") + (menuId === p.id ? " ctx" : "") + (d ? " drop-" + d : "")}
+          onContextMenu={(e) => onMenu(e, p)}
           style={{ paddingLeft: 6 + depth * 14 }}
           draggable
           onDragStart={(e) => {
@@ -580,7 +696,7 @@ function Tree({ parentId, depth, ctx, route }) {
             <Icon name="plus" />
           </button>
         </div>
-        {open && <Tree parentId={p.id} depth={depth + 1} ctx={ctx} route={route} />}
+        {open && <Tree parentId={p.id} depth={depth + 1} ctx={ctx} route={route} onMenu={onMenu} menuId={menuId} />}
       </div>
     );
   });
@@ -710,12 +826,12 @@ function toPage(page, ctx) {
 }
 
 // 刪資料夾：問要連底下的頁面一起刪，還是把頁面移出來
-function FolderTrashDialog({ page, ctx, onClose }) {
+function FolderTrashDialog({ page, ctx, onClose, stay = false }) {
   const sub = ctx.kids(page.id);
   const parent = page.parentId ? ctx.byId[page.parentId] : null;
   const trashFolder = () => {
     ctx.updatePage(page.id, { trashed: true, trashedAt: now() });
-    go(page.parentId ? "p/" + page.parentId : "");
+    if (!stay) go(page.parentId ? "p/" + page.parentId : "");
   };
   const moveOut = () => {
     // 移出來的頁面維持原本的同步設定（原本是跟著資料夾同步的，改成自己打開）
@@ -986,8 +1102,14 @@ function PageMenu({ page, ctx }) {
             <button className="mrow" onClick={() => (close(), createPage({ parentId: page.id, type: "board" }))}>
               新增子白板
             </button>
+            <button className="mrow" onClick={() => (close(), createPage({ parentId: page.id, type: "mindmap" }))}>
+              新增子心智圖
+            </button>
             <button className="mrow" onClick={() => (close(), createPage({ parentId: page.id, type: "folder" }))}>
               新增子資料夾
+            </button>
+            <button className="mrow" onClick={() => (close(), copyPage(page, ctx))}>
+              建立複本
             </button>
             <button className="mrow" onClick={() => (close(), setMoving(true))}>
               移動到…
@@ -1869,6 +1991,9 @@ function Login() {
 }
 
 const PATHS = {
+  copy: "M9 9h11v11H9zM15 9V4H4v11h5",
+  edit: "M4 20h4L19 9l-4-4L4 16zM13 7l4 4",
+  move: "M14 5l6 6-6 6M20 11H9a5 5 0 0 0-5 5v3",
   menu: "M3 6h18M3 12h18M3 18h18",
   inbox: "M4 13h4.5l1.5 3h4l1.5-3H20M4 13l2.5-7h11L20 13v6H4z",
   left: "M15 18l-6-6 6-6M20 18l-6-6 6-6",

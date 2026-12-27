@@ -98,6 +98,30 @@ export function mergeBlocks(base, mine, theirs) {
 
 /* ---------- 心智圖 ---------- */
 // 攤平成 { id, parent, data }，合併後再組回樹
+// 一邊把分支搬走、另一邊改了同一個分支的文字：兩個都保留
+function combineMoveAndEdit(fb, fm, ft) {
+  const B = new Map(fb.map((x) => [x.id, x]));
+  const T = new Map(ft.map((x, i) => [x.id, i]));
+  const sig = (x) => JSON.stringify(x.data);
+  fm.forEach((m, i) => {
+    const b = B.get(m.id);
+    const t = ft[T.get(m.id)];
+    if (!b || !t) return;
+    const pm = m.parent !== b.parent, pt = t.parent !== b.parent;
+    const dm = sig(m) !== sig(b), dt = sig(t) !== sig(b);
+    if (!(pm || dm) || !(pt || dt)) return;
+    if (pm && pt && m.parent !== t.parent) return; // 真的改到同一件事，照原本的衝突處理
+    // 文字、收合、左右邊分開看：各改各的就都留下
+    const data = {};
+    for (const k of new Set([...Object.keys(b.data), ...Object.keys(m.data), ...Object.keys(t.data)])) {
+      const [vb, vm, vt] = [b, m, t].map((x) => JSON.stringify(x.data[k]));
+      if (vm !== vb && vt !== vb && vm !== vt) return;
+      const v = vm !== vb ? m.data[k] : t.data[k];
+      if (v !== undefined) data[k] = v;
+    }
+    fm[i] = ft[T.get(m.id)] = { id: m.id, parent: pm ? m.parent : t.parent, data };
+  });
+}
 function flatten(map) {
   const out = [];
   const walk = (n, parent) => {
@@ -112,7 +136,33 @@ export function mergeMaps(base, mine, theirs) {
   const fb = base ? flatten(base) : null;
   const fm = flatten(mine),
     ft = flatten(theirs);
-  const { items, conflicts } = mergeList(fb, fm, ft);
+  if (fb) combineMoveAndEdit(fb, fm, ft);
+  let { items, conflicts } = mergeList(fb, fm, ft);
+  // 這台沒動過順序、另一台有重新排列 → 用另一台的順序
+  if (fb) {
+    const inAll = new Set(fb.map((x) => x.id).filter((id) => fm.some((x) => x.id === id) && ft.some((x) => x.id === id)));
+    const seq = (l) => l.map((x) => x.id).filter((id) => inAll.has(id)).join();
+    if (seq(fm) === seq(fb) && seq(ft) !== seq(fb)) {
+      const byId = new Map(items.map((x) => [x.id, x]));
+      items = order(ft.map((x) => x.id), fm.map((x) => x.id), new Set(byId.keys())).map((id) => byId.get(id));
+    }
+  }
+  // 兩邊把分支互相搬進對方底下會繞成一圈（從中心走不到，整串會不見）：把其中一個掛回中心
+  {
+    const byId = new Map(items.map((x) => [x.id, x]));
+    const safe = new Set();
+    for (const it of items) {
+      const seen = new Set();
+      let q = it;
+      while (q && !safe.has(q.id) && !seen.has(q.id)) seen.add(q.id), (q = byId.get(q.parent));
+      if (q && seen.has(q.id)) {
+        byId.set(q.id, { ...q, parent: "root" });
+        items = items.map((x) => (x.id === q.id ? byId.get(q.id) : x));
+        conflicts++;
+      }
+      seen.forEach((id) => safe.add(id));
+    }
+  }
   const nodes = new Map(items.map((r) => [r.id, { ...r.data, children: [] }]));
   const top = { ...(mine?.root || theirs?.root || { id: "root", text: "" }), children: [] };
   for (const r of items) {
@@ -120,7 +170,10 @@ export function mergeMaps(base, mine, theirs) {
     parent.children.push(nodes.get(r.id));
   }
   // 根節點本身（標題文字等）以這台為準
-  return { map: { ...(mine || theirs), root: top }, conflicts };
+  const map = { ...(mine || theirs), root: top };
+  // 排法：這台沒換、另一台換了 → 用另一台的
+  if (base && mine?.layout === base.layout && theirs?.layout) map.layout = theirs.layout;
+  return { map, conflicts };
 }
 
 /* ---------- 白板 ---------- */
