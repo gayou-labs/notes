@@ -3,6 +3,7 @@
 import { useSyncExternalStore } from "react";
 import { store, uid16 } from "./store.js";
 import { gh, BASE, isConfigured } from "./aisync.js";
+import { discussFileOf, loadDiscussFiles, setDiscussError } from "./discuss.js";
 import { newVer } from "./merge.js";
 import { actions, getPage, getPages, titleOf, linkedIds } from "./registry.js";
 
@@ -553,6 +554,7 @@ async function fetchRemote() {
   const commit = await gh(`/git/commits/${ref.object.sha}`);
   const tree = await gh(`/git/trees/${commit.tree.sha}?recursive=1`);
   tree.tree.filter((t) => t.type === "blob" && isInboxFile(t.path)).forEach((t) => found.push({ branch: main, path: t.path, sha: t.sha }));
+  const talk = tree.tree.filter((t) => t.type === "blob" && discussFileOf(t.path)).map((t) => ({ branch: main, path: t.path, sha: t.sha }));
   // AI 開的分支（例如 Codex 的 PR）裡新增的收件匣檔案
   const branches = await gh(`/branches?per_page=50`);
   for (const b of branches) {
@@ -562,8 +564,12 @@ async function fetchRemote() {
       (cmp.files || [])
         .filter((f) => f.status !== "removed" && isInboxFile(f.filename))
         .forEach((f) => found.push({ branch: b.name, path: f.filename, sha: f.sha }));
+      (cmp.files || [])
+        .filter((f) => f.status !== "removed" && discussFileOf(f.filename))
+        .forEach((f) => talk.push({ branch: b.name, path: f.filename, sha: f.sha }));
     } catch {}
   }
+  await loadDiscussFiles(talk, main).catch((e) => setDiscussError(e.message || String(e)));
   const old = new Map(state.items.map((it) => [it.key, it]));
   const items = [];
   for (const f of found) {

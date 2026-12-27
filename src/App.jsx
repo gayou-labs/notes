@@ -16,6 +16,7 @@ import { setPageIndex, actions, touchPage } from "./registry.js";
 import { BacklinksPanel } from "./Links.jsx";
 import { HistoryPanel, usePageHistory } from "./History.jsx";
 import { VersionsPanel } from "./Versions.jsx";
+import { DiscussPanel, DiscussButton } from "./Discuss.jsx";
 import { linesOf } from "./lines.js";
 import { pageToMarkdown, pageToZip, planTemplate } from "./md.js";
 import * as ai from "./aisync.js";
@@ -128,17 +129,22 @@ export default function App() {
   });
   const [histOpen, setHistOpenRaw] = useState(false);
   const [verOpen, setVerOpenRaw] = useState(false);
+  const [disOpen, setDisOpenRaw] = useState(false);
+  const setDisOpen = (v) => {
+    setDisOpenRaw(v);
+    if (v) (setBlOpen(false), setHistOpenRaw(false), setVerOpenRaw(false));
+  };
   const setHistOpen = (v) => {
     setHistOpenRaw(v);
-    if (v) (setBlOpen(false), setVerOpenRaw(false));
+    if (v) (setBlOpen(false), setVerOpenRaw(false), setDisOpenRaw(false));
   };
   const setVerOpen = (v) => {
     setVerOpenRaw(v);
-    if (v) (setBlOpen(false), setHistOpenRaw(false));
+    if (v) (setBlOpen(false), setHistOpenRaw(false), setDisOpenRaw(false));
   };
   const setBlOpen = (v) => {
     setBlOpenRaw(v);
-    if (v) (setHistOpenRaw(false), setVerOpenRaw(false));
+    if (v) (setHistOpenRaw(false), setVerOpenRaw(false), setDisOpenRaw(false));
     try {
       localStorage.setItem("notes-rpanel", v ? "1" : "0");
     } catch {}
@@ -354,6 +360,7 @@ export default function App() {
             {route.view === "inbox" && <span className="crumb">🤖 AI 建議</span>}
           </nav>
           <SyncDot sync={sync} />
+          {page && page.type !== "folder" && !isGone(page) && <DiscussButton page={page} open={disOpen} onClick={() => setDisOpen(!disOpen)} />}
           {page && (
             <button className={"ibtn" + (blOpen ? " on" : "")} title="反向連結" onClick={() => setBlOpen(!blOpen)}>
               <Icon name="link" />
@@ -398,8 +405,10 @@ export default function App() {
               </button>
             </div>
           )}</div>
+          {page && (blOpen || histOpen || verOpen || (disOpen && page.type !== "folder" && !isGone(page))) && <PanelResizer />}
           {page && blOpen && <BacklinksPanel page={page} ctx={ctx} onClose={() => setBlOpen(false)} />}
           {page && histOpen && <HistoryPanel page={page} onClose={() => setHistOpen(false)} />}
+          {page && disOpen && page.type !== "folder" && !isGone(page) && <DiscussPanel key={page.id} page={page} ctx={ctx} onClose={() => setDisOpen(false)} />}
           {page && verOpen && <VersionsPanel page={page} onClose={() => setVerOpen(false)} />}
         </div>
       </main>
@@ -1885,5 +1894,53 @@ function Icon({ name }) {
     <svg className={"ic ic-" + name} viewBox="0 0 24 24" fill={name === "star-on" ? "currentColor" : "none"} stroke="currentColor" strokeWidth={name === "more" ? 3 : 1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
       <path d={PATHS[name]} />
     </svg>
+  );
+}
+
+// 右側欄（討論、反向連結、版本紀錄…）的寬度：拖左邊界調整，雙擊恢復預設；記在這台裝置
+const RPW = "notes-rpw";
+const setPanelWidth = (w) => (w ? document.documentElement.style.setProperty("--rpw", w + "px") : document.documentElement.style.removeProperty("--rpw"));
+const clampPanel = (w) => Math.round(Math.max(280, Math.min(w, 760, window.innerWidth * 0.6)));
+function PanelResizer() {
+  const ref = useRef(null);
+  useEffect(() => {
+    const fit = () => {
+      const w = Number(localStorage.getItem(RPW)) || 0;
+      setPanelWidth(w && clampPanel(w));
+    };
+    fit();
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
+  }, []);
+  const save = (w) => {
+    try {
+      w ? localStorage.setItem(RPW, w) : localStorage.removeItem(RPW);
+    } catch {}
+    setPanelWidth(w);
+  };
+  const widthNow = () => ref.current.parentElement.querySelector(".rpanel").getBoundingClientRect().width;
+  const down = (e) => {
+    e.preventDefault();
+    const el = e.currentTarget;
+    const x = e.clientX;
+    const start = widthNow();
+    let w = 0;
+    el.setPointerCapture(e.pointerId);
+    el.classList.add("on");
+    const move = (ev) => setPanelWidth((w = clampPanel(start + x - ev.clientX)));
+    const up = () => {
+      el.removeEventListener("pointermove", move);
+      el.classList.remove("on");
+      if (w) save(w);
+    };
+    el.addEventListener("pointermove", move);
+    el.addEventListener("lostpointercapture", up, { once: true });
+  };
+  const key = (e) => {
+    const d = e.key === "ArrowLeft" ? 24 : e.key === "ArrowRight" ? -24 : 0;
+    if (d) (e.preventDefault(), save(clampPanel(widthNow() + d)));
+  };
+  return (
+    <div ref={ref} className="rp-resize" role="separator" aria-orientation="vertical" aria-label="調整側邊欄寬度" tabIndex={0} title="拖曳調整寬度，雙擊恢復預設" onPointerDown={down} onDoubleClick={() => save(0)} onKeyDown={key} />
   );
 }

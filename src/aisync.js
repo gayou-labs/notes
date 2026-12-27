@@ -3,6 +3,7 @@
 import { store, CHANNEL } from "./store.js";
 import { buildBundle } from "./md.js";
 import { titleOf } from "./registry.js";
+import { discussHelp, syncDiscuss } from "./discuss.js";
 
 const LS_REPO = "notes-ai-repo";
 const LS_TOKEN = "notes-ai-token";
@@ -165,7 +166,7 @@ note: 一句話說明這筆建議在做什麼
   原文要一字不差（標點也要一樣），而且要抄得夠長，讓它在那一頁只出現一次；出現好幾次的話不會自動套用
 - INDEX.md 標示「資料夾」的頁面沒有內文：不能對它 append／edit／replace，只能用 parent 指定它，在底下新增頁面，或修改底下的頁面
 - INDEX.md 標示「自動更新」的頁面：你在它（或它底下）新增頁面、補充、只改某幾段，會**直接生效**，不會等我確認，請更謹慎；整頁改寫還是會等我確認
-- 不要修改收件匣以外的檔案
+- 不要修改收件匣和討論資料夾以外的檔案
 `;
 }
 
@@ -180,9 +181,11 @@ const AGENTS_MD = () => `# 給 AI 的說明（Claude、Codex、GPT 請先讀）
   - 「（尚未填寫）」代表我還沒決定，請不要自己假設。
   - 「已經決定的事」是前提，除非我說要改，否則請照著做。
 - \`INDEX.md\`：目前有哪些規劃、最後編輯時間，以及每一頁的檔案位置、ID 和版本。**請先讀這個**，再打開需要的頁面。
+- \`discuss/\`：每一頁的討論留言（見下面「在頁面上留言討論」）。
 
 **請不要直接修改 \`pages/\`、\`INDEX.md\`、\`AGENTS.md\`**，它們每次同步都會被覆蓋。
 
+${discussHelp()}
 ${formatHelp()}
 如果你沒辦法直接提交到主分支（例如 Codex 會開分支或 PR），也沒關係，筆記工具會讀到分支裡的收件匣檔案。
 `;
@@ -286,10 +289,12 @@ async function doSync({ pages, byId, kids: allKids }, { onStatus } = {}) {
     const dirRel = dirOf.get(p.id);
     const dir = BASE + dirRel;
     const cs = kids(p.id);
-    const extra = cs.length
-      ? "## 子頁面\n\n" +
-        cs.map((c) => `- [${titleOf(c)}](${rel(dirRel, dirOf.get(c.id))})（${TYPE2[c.type] || "文件"}，最後編輯 ${new Date(c.updatedAt || c.createdAt).toLocaleString("zh-TW")}）`).join("\n")
-      : "";
+    const extra =
+      (cs.length
+        ? "## 子頁面\n\n" +
+          cs.map((c) => `- [${titleOf(c)}](${rel(dirRel, dirOf.get(c.id))})（${TYPE2[c.type] || "文件"}，最後編輯 ${new Date(c.updatedAt || c.createdAt).toLocaleString("zh-TW")}）`).join("\n") +
+          "\n\n"
+        : "") + `## 討論\n\n這一頁的留言放在 \`${BASE}discuss/${p.id}/\`（沒有這個資料夾就是還沒有人留言）。要留言請照 AGENTS.md 的「在頁面上留言討論」。`;
     const bundle = await buildBundle(
       p,
       { byId, kids, withChildren: false, withLinked: true, path, extra, embedOk: (id) => dirOf.has(id), linkedRef: (q) => (dirOf.has(q.id) ? rel(dirRel, dirOf.get(q.id)) : false) },
@@ -318,10 +323,15 @@ async function doSync({ pages, byId, kids: allKids }, { onStatus } = {}) {
     {
       bytes: enc(
         `# 規劃目錄\n\n由筆記工具自動同步。\n\n| 規劃 | 最後編輯 |\n| --- | --- |\n${index.join("\n") || "| （目前沒有同步任何頁面） | |"}\n` +
-          (ids.length ? `\n## 頁面 ID\n\n寫收件匣建議時，target／parent 請用這裡的 ID，based_on 填這裡的版本。\n\n${ids.join("\n")}\n` : ""),
+          (ids.length ? `\n## 頁面 ID\n\n寫收件匣建議時，target／parent 請用這裡的 ID，based_on 填這裡的版本；某一頁的討論留言放在 \`${BASE}discuss/<頁面 ID>/\`。\n\n${ids.join("\n")}\n` : ""),
       ),
     },
   );
+
+  // 沒有在同步的頁面：討論留言也一起拿掉（先備份）；重新同步的頁面把留言放回去
+  const talk = await syncDiscuss({ remote, branch, synced: (id) => dirOf.has(id), parked: state.parked });
+  newState.parked = talk.parked;
+  talk.adds.forEach((f) => desired.set(f.path, { bytes: enc(f.text) }));
 
   // 2. 找出有變的檔案、要刪掉的檔案（只管 pages/ 和自動產生的那幾個檔案）
   const entries = [];
@@ -332,7 +342,7 @@ async function doSync({ pages, byId, kids: allKids }, { onStatus } = {}) {
     entries.push({ path, bytes: f.bytes });
   }
   const managed = (p) => p.startsWith(BASE + "pages/");
-  const deletes = [...remote.keys()].filter((p) => managed(p) && !desired.has(p));
+  const deletes = [...remote.keys()].filter((p) => managed(p) && !desired.has(p)).concat(talk.deletes);
   if (!entries.length && !deletes.length) {
     await store.putKV(STATE_KEY, JSON.stringify(newState)).catch(() => {});
     say("");

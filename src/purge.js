@@ -1,5 +1,6 @@
 // 永久刪除：頁面本身之外，把只屬於它的圖片、版本紀錄、AI 修改紀錄和備份、HTML 小工具存的資料一起清掉
 import { store } from "./store.js";
+import { purgeDiscuss } from "./discuss.js";
 
 function refsOf(body) {
   const files = new Set();
@@ -46,6 +47,7 @@ export async function purgePages(ids, onProgress) {
     } catch {}
     for (const e of hist) for (const k of ["ai-undo-", "ai-after-", "ai-raw-"]) await store.removeKV(k + e.id).catch(() => {});
     await store.removeKV("ai-history-" + id).catch(() => {});
+    await purgeDiscuss(id).catch(() => {});
   }
   for (const k of embeds) await store.removeKV(k).catch(() => {});
   // 4. 圖片：其他頁面沒用到才刪

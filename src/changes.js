@@ -189,3 +189,14 @@ export function flashBlock(id) {
   setTimeout(() => hl.remove(), 2600);
   return true;
 }
+
+// 留言裡引用的一句話 → 找出頁面上是哪一段／哪個分支／哪個圖形（找不到回傳 null）
+export function findByText(type, body, quote) {
+  const n = (t) => String(t || "").normalize("NFKC").replace(/\s+/g, "").replace(/[“”「」『』"]/g, '"').toLowerCase();
+  const q = n(quote).replace(/^["']|["']$/g, "");
+  if (!q) return null;
+  const data = parse(body);
+  const list = type === "mindmap" ? flatNodes(data) : type === "board" ? flatElements(data) : Array.isArray(data) ? flatBlocks(data) : [];
+  const hit = list.find((x) => n(x.text) === q) || list.find((x) => n(x.text).includes(q)) || (q.length >= 6 && list.find((x) => n(x.text).length >= 4 && q.includes(n(x.text))));
+  return hit ? hit.id : null;
+}
