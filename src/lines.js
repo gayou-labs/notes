@@ -50,6 +50,7 @@ function boardLines(body, byId) {
 }
 
 export function linesOf(page, data, byId) {
+  if (page?.type === "folder") return []; // 資料夾沒有內文（轉換前的內文藏起來，不出現在搜尋）
   if (page?.type === "board") return boardLines(data?.body, byId);
   if (page?.type === "mindmap") return mindLines(data?.body);
   return blockLines(data?.body, byId);

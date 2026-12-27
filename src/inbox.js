@@ -500,7 +500,7 @@ async function autoCheck(it) {
   }
   if (it.action === "replace") return null; // 整頁改寫一律要你確認
   const target = resolvePage(it.target);
-  if (!target || !autoScope(target) || target.type === "board") return null;
+  if (!target || !autoScope(target) || target.type === "board" || target.type === "folder") return null;
   if (target.id === openPageId()) return null; // 你正開著這一頁：先不動，等你離開再套用
   if (it.action === "edit") {
     if (target.type !== "doc") return null;
@@ -787,6 +787,7 @@ export async function importItem(it, { targetId, parentId, asNew = false, _orig 
   const page = getPage(targetId);
   if (!page || page.trashed) throw new Error("請先選要修改哪一頁");
   if (page.type === "board") throw new Error("白板不能用這種方式修改");
+  if (page.type === "folder") throw new Error(`「${titleOf(page)}」是資料夾，沒有內文，不能補充或修改；可以改成在它底下新增頁面`);
   const cur = await readCurrent(page.id);
   const before = cur.body;
   // 先把修改前的內容存好，存不進去就不改

@@ -163,6 +163,7 @@ note: 一句話說明這筆建議在做什麼
 
   標題底下寫著「（尚未填寫）」的段落是空的：請用「插在這段後面」，原文寫那個標題就好
   原文要一字不差（標點也要一樣），而且要抄得夠長，讓它在那一頁只出現一次；出現好幾次的話不會自動套用
+- INDEX.md 標示「資料夾」的頁面沒有內文：不能對它 append／edit／replace，只能用 parent 指定它，在底下新增頁面，或修改底下的頁面
 - INDEX.md 標示「自動更新」的頁面：你在它（或它底下）新增頁面、補充、只改某幾段，會**直接生效**，不會等我確認，請更謹慎；整頁改寫還是會等我確認
 - 不要修改收件匣以外的檔案
 `;
@@ -245,7 +246,7 @@ async function doSync({ pages, byId, kids: allKids }, { onStatus } = {}) {
   const newState = { roots: {}, boards: {} };
   const index = [];
   const ids = [];
-  const TYPE = { doc: "文件", board: "白板", mindmap: "心智圖" };
+  const TYPE = { doc: "文件", board: "白板", mindmap: "心智圖", folder: "資料夾" };
   const listIds = (p, d, auto = false) => {
     auto = auto || !!p.aiAuto;
     ids.push(`${"  ".repeat(d)}- [${titleOf(p)}](${dirOf.get(p.id).split("/").map(encodeURIComponent).join("/")}README.md)（${TYPE[p.type] || "文件"}${auto ? "，自動更新" : ""}）：ID \`${p.id}\`，版本 \`${p.updatedAt || 0}\``);
@@ -280,7 +281,7 @@ async function doSync({ pages, byId, kids: allKids }, { onStatus } = {}) {
     while (i < a.length && i < b.length && a[i] === b[i]) i++;
     return [...a.slice(i).map(() => ".."), ...b.slice(i)].map(encodeURIComponent).join("/") + "/README.md";
   };
-  const TYPE2 = { doc: "文件", board: "白板", mindmap: "心智圖" };
+  const TYPE2 = { doc: "文件", board: "白板", mindmap: "心智圖", folder: "資料夾" };
   const writePage = async (p, path) => {
     const dirRel = dirOf.get(p.id);
     const dir = BASE + dirRel;

@@ -190,12 +190,15 @@ export async function pageToMarkdown(page, { byId, kids, withChildren = true, wi
   const walk = async (p, level, path) => {
     if (!p || seen.has(p.id)) return;
     seen.add(p.id);
-    const data = content && p.id === page.id ? content : await store.getContent(p.id).catch(() => null);
+    const isFolder = p.type === "folder";
+    const data = isFolder ? null : content && p.id === page.id ? content : await store.getContent(p.id).catch(() => null);
     const head = "#".repeat(Math.min(level, 6));
-    out.push(`${head} ${titleOf(p)}`);
+    out.push(`${head} ${titleOf(p)}${isFolder ? "（資料夾）" : ""}`);
     const meta = [path.length ? "位置：" + path.join(" / ") : "", "最後編輯：" + new Date(p.updatedAt || p.createdAt).toLocaleString("zh-TW")].filter(Boolean);
     out.push(`<!-- ${meta.join("；")} -->`, "");
-    if (p.type === "mindmap") {
+    if (isFolder) {
+      out.push("> 📁 這是資料夾，沒有內文，只用來放底下的頁面。請不要把內容寫進這裡；要新增內容，請在它底下新增頁面（parent 填這個資料夾），或修改底下的頁面。", "");
+    } else if (p.type === "mindmap") {
       const { parseMap, mapToOutline } = await import("./MindMap.jsx");
       out.push(...mapToOutline(parseMap(data), titleOf(p)));
     } else if (p.type === "board") {

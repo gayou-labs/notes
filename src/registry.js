@@ -23,8 +23,8 @@ export const actions = {
   theme: "light",
 };
 
-export const titleOf = (p) => p?.title?.trim() || (p?.type === "board" ? "未命名白板" : p?.type === "mindmap" ? "未命名心智圖" : "未命名");
-export const iconOf = (p) => p?.icon || (p?.type === "board" ? "🖼️" : p?.type === "mindmap" ? "🧠" : "📄");
+export const titleOf = (p) => p?.title?.trim() || (p?.type === "board" ? "未命名白板" : p?.type === "mindmap" ? "未命名心智圖" : p?.type === "folder" ? "未命名資料夾" : "未命名");
+export const iconOf = (p) => p?.icon || (p?.type === "board" ? "🖼️" : p?.type === "mindmap" ? "🧠" : p?.type === "folder" ? "📁" : "📄");
 
 // 找出內容裡連到的頁面（頁面連結、嵌入的白板）
 export function linkedIds(blocks) {

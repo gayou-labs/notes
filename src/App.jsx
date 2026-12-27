@@ -16,6 +16,7 @@ import { setPageIndex, actions, touchPage } from "./registry.js";
 import { BacklinksPanel } from "./Links.jsx";
 import { HistoryPanel, usePageHistory } from "./History.jsx";
 import { VersionsPanel } from "./Versions.jsx";
+import { linesOf } from "./lines.js";
 import { pageToMarkdown, pageToZip, planTemplate } from "./md.js";
 import * as ai from "./aisync.js";
 import { useInbox, refreshInbox, clearAutoNote, autoScope, retryAuto, isSynced } from "./inbox.js";
@@ -60,8 +61,8 @@ const EMOJIS = "📝 📒 📓 📔 📕 📗 📘 📙 📚 📄 📋 📌 📎
 /* ---------------- 小工具 ---------------- */
 const now = () => Date.now();
 const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0) || (a.createdAt ?? 0) - (b.createdAt ?? 0);
-const titleOf = (p) => p?.title?.trim() || (p?.type === "board" ? "未命名白板" : p?.type === "mindmap" ? "未命名心智圖" : "未命名");
-const iconOf = (p) => p?.icon || (p?.type === "board" ? "🖼️" : p?.type === "mindmap" ? "🧠" : "📄");
+const titleOf = (p) => p?.title?.trim() || (p?.type === "board" ? "未命名白板" : p?.type === "mindmap" ? "未命名心智圖" : p?.type === "folder" ? "未命名資料夾" : "未命名");
+const iconOf = (p) => p?.icon || (p?.type === "board" ? "🖼️" : p?.type === "mindmap" ? "🧠" : p?.type === "folder" ? "📁" : "📄");
 
 function useHashRoute() {
   const get = () => {
@@ -218,7 +219,7 @@ export default function App() {
       : type === "mindmap"
         ? JSON.stringify({ root: { id: "root", text: "", children: ["想法 1", "想法 2", "想法 3"].map((t) => ({ id: nid(), text: t, children: [] })) } })
         : "";
-    store.putContent(p.id, { body, clientId: "template", savedAt: now(), ver: newVer(), base: null }).catch(() => {});
+    if (type !== "folder") store.putContent(p.id, { body, clientId: "template", savedAt: now(), ver: newVer(), base: null }).catch(() => {});
     store.putPage(p).catch(() => {});
     if (parentId) setExpanded(parentId, true);
     if (open) go("p/" + p.id);
@@ -463,6 +464,9 @@ function Sidebar({ ctx, route, sync, onSearch, onClose }) {
         <div className="sec">
           頁面
           <span className="sec-actions">
+            <button className="ibtn xs" title="新增資料夾" onClick={() => createPage({ type: "folder" })}>
+              <Icon name="folder" />
+            </button>
             <button className="ibtn xs" title="新增心智圖" onClick={() => createPage({ type: "mindmap" })}>
               <Icon name="mind" />
             </button>
@@ -597,6 +601,150 @@ function ConflictBanner({ page, ctx }) {
 }
 
 function PageView({ page, ctx }) {
+  if (page.type === "folder") return <FolderView page={page} ctx={ctx} />;
+  return <PageViewInner page={page} ctx={ctx} />;
+}
+
+/* ---------------- 資料夾 ---------------- */
+const TYPE_NAME = { doc: "文件", board: "白板", mindmap: "心智圖", folder: "資料夾" };
+const whenStr = (t) => {
+  if (!t) return "";
+  const d = new Date(t);
+  const diff = Date.now() - t;
+  if (diff < 60_000) return "剛剛";
+  if (diff < 3600_000) return Math.floor(diff / 60_000) + " 分鐘前";
+  if (diff < 86400_000 && d.getDate() === new Date().getDate()) return d.toLocaleTimeString("zh-TW", { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleString("zh-TW", { year: d.getFullYear() === new Date().getFullYear() ? undefined : "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+};
+function FolderView({ page, ctx }) {
+  const sub = ctx.kids(page.id);
+  const lastOf = (p) => Math.max(p.updatedAt || p.createdAt || 0, ...(p.type === "folder" ? ctx.kids(p.id).map((c) => c.updatedAt || 0) : []));
+  return (
+    <div className="page folder-page">
+      <div className="page-head">
+        <IconPicker page={page} ctx={ctx} />
+        <TitleInput page={page} ctx={ctx} />
+      </div>
+      <p className="muted sm folder-note">
+        📁 資料夾：沒有內文，只放底下的頁面。
+        {page.prevType && "（轉成資料夾前的內文還保留著，從右上角「⋯」轉回頁面就會恢復。）"}
+      </p>
+      {sub.length === 0 ? (
+        <p className="muted folder-empty">這個資料夾還是空的。</p>
+      ) : (
+        <div className="folder-list">
+          {sub.map((p) => {
+            const n = p.type === "folder" ? ctx.kids(p.id).length : 0;
+            return (
+              <a key={p.id} className="folder-row" href={"#/p/" + p.id}>
+                <span className="pi">{iconOf(p)}</span>
+                <span className="fr-title">{titleOf(p)}</span>
+                <span className="fr-type">{p.type === "folder" ? `資料夾・${n} 頁` : TYPE_NAME[p.type || "doc"]}</span>
+                <span className="fr-time">{whenStr(lastOf(p))}</span>
+              </a>
+            );
+          })}
+        </div>
+      )}
+      <div className="sub-add">
+        <button className="btn ghost sm" onClick={() => ctx.createPage({ parentId: page.id })}>
+          ＋ 頁面
+        </button>
+        <button className="btn ghost sm" onClick={() => ctx.createPage({ parentId: page.id, type: "board" })}>
+          ＋ 白板
+        </button>
+        <button className="btn ghost sm" onClick={() => ctx.createPage({ parentId: page.id, type: "mindmap" })}>
+          ＋ 心智圖
+        </button>
+        <button className="btn ghost sm" onClick={() => ctx.createPage({ parentId: page.id, type: "folder" })}>
+          ＋ 資料夾
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// 頁面 ↔ 資料夾：底下的頁面、ID、同步設定都不動；原本的內文不刪，只是先藏起來
+async function hasContent(page) {
+  const d = await store.getContent(page.id).catch(() => null);
+  if (!d?.body) return false;
+  try {
+    const v = JSON.parse(d.body);
+    if (page.type === "board") return (v.elements || []).some((e) => !e.isDeleted);
+    if (page.type === "mindmap") {
+      const texts = [];
+      const walk = (n) => (n.children || []).forEach((c) => (texts.push(c.text || ""), walk(c)));
+      walk(v.root || {});
+      return !(texts.length === 3 && texts.every((t, i) => t === `想法 ${i + 1}`)) && texts.some((t) => t.trim());
+    }
+    return linesOf(page, d, {}).some((l) => String(l).trim());
+  } catch {
+    return true;
+  }
+}
+async function toFolder(page, ctx) {
+  if (await hasContent(page)) {
+    const what = TYPE_NAME[page.type || "doc"];
+    if (
+      !confirm(
+        `「${titleOf(page)}」這個${what}裡面有內容。\n\n轉成資料夾後，這些內容會先藏起來（不會刪除），畫面上只會列出底下的頁面；之後從「⋯」選「轉回${what}」就會恢復。\n\n要轉成資料夾嗎？`,
+      )
+    )
+      return;
+  }
+  ctx.updatePage(page.id, { type: "folder", prevType: page.type || "doc", prevLinks: page.links || [], links: [], fullWidth: false });
+}
+function toPage(page, ctx) {
+  const type = page.prevType || "doc";
+  ctx.updatePage(page.id, { type, prevType: null, links: page.prevLinks || [], prevLinks: null, fullWidth: type !== "doc" });
+}
+
+// 刪資料夾：問要連底下的頁面一起刪，還是把頁面移出來
+function FolderTrashDialog({ page, ctx, onClose }) {
+  const sub = ctx.kids(page.id);
+  const parent = page.parentId ? ctx.byId[page.parentId] : null;
+  const trashFolder = () => {
+    ctx.updatePage(page.id, { trashed: true, trashedAt: now() });
+    go(page.parentId ? "p/" + page.parentId : "");
+  };
+  const moveOut = () => {
+    // 移出來的頁面維持原本的同步設定（原本是跟著資料夾同步的，改成自己打開）
+    const sibs = ctx.kids(page.parentId || null);
+    const base = page.order ?? (sibs.at(-1)?.order || 0);
+    sub.forEach((c, i) => {
+      const patch = { parentId: page.parentId || null, order: base + (i + 1) / (sub.length + 1) };
+      if (page.aiSync && !c.aiExclude) patch.aiSync = true;
+      if (page.aiAuto && !c.aiExclude) patch.aiAuto = true;
+      ctx.updatePage(c.id, patch);
+    });
+    trashFolder();
+  };
+  return (
+    <div className="modal-scrim" onClick={onClose}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-title">刪除資料夾「{titleOf(page)}」</div>
+        <p style={{ padding: "0 10px", margin: "4px 0 12px" }}>底下還有 {sub.length} 個頁面，要怎麼處理？</p>
+        <div className="folder-del">
+          <button className="btn" onClick={() => (moveOut(), onClose())}>
+            只刪資料夾，把頁面移出來
+            <span className="muted sm">頁面會移到{parent ? `「${titleOf(parent)}」` : "最上層"}，同步給 AI 的設定不變</span>
+          </button>
+          <button className="btn danger" onClick={() => (trashFolder(), onClose())}>
+            連同底下的頁面一起移到垃圾桶
+            <span className="muted sm">之後可以從垃圾桶整個還原</span>
+          </button>
+        </div>
+        <div className="row-end" style={{ padding: "0 8px 6px" }}>
+          <button className="btn sm ghost" onClick={onClose}>
+            取消
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PageViewInner({ page, ctx }) {
   const { updatePage, kids, touch, theme, pages, isGone } = ctx;
   const sub = kids(page.id);
   const backlinks = pages.filter((p) => p.id !== page.id && (p.links || []).includes(page.id) && !isGone(p));
@@ -698,7 +846,7 @@ function TitleInput({ page, ctx, small }) {
     ref,
     className: small ? "title-sm" : "title",
     value: v,
-    placeholder: page.type === "board" ? "未命名白板" : page.type === "mindmap" ? "未命名心智圖（也就是中心主題）" : "未命名",
+    placeholder: page.type === "board" ? "未命名白板" : page.type === "mindmap" ? "未命名心智圖（也就是中心主題）" : page.type === "folder" ? "未命名資料夾" : "未命名",
     onFocus: () => (editing.current = true),
     onBlur: () => {
       editing.current = false;
@@ -762,8 +910,10 @@ function PageMenu({ page, ctx }) {
   const [open, setOpen] = useState(false);
   const [moving, setMoving] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [trashing, setTrashing] = useState(false);
   const { updatePage, createPage } = ctx;
   const close = () => setOpen(false);
+  const isFolder = page.type === "folder";
   return (
     <div className="menuwrap">
       <button className={"ibtn" + (page.favorite ? " fav" : "")} title={page.favorite ? "取消收藏" : "收藏"} onClick={() => updatePage(page.id, { favorite: !page.favorite })}>
@@ -795,17 +945,27 @@ function PageMenu({ page, ctx }) {
             <button className="mrow" onClick={() => (close(), createPage({ parentId: page.id, type: "board" }))}>
               新增子白板
             </button>
+            <button className="mrow" onClick={() => (close(), createPage({ parentId: page.id, type: "folder" }))}>
+              新增子資料夾
+            </button>
             <button className="mrow" onClick={() => (close(), setMoving(true))}>
               移動到…
             </button>
             <button className="mrow" onClick={() => (close(), setExporting(true))}>
               複製給 AI…
             </button>
-            <button className="mrow" onClick={() => (close(), ctx.setVerOpen(true))}>
-              版本紀錄
-            </button>
-            <button className="mrow" onClick={() => (close(), ctx.setHistOpen(true))}>
-              AI 修改紀錄
+            {!isFolder && (
+              <>
+                <button className="mrow" onClick={() => (close(), ctx.setVerOpen(true))}>
+                  版本紀錄
+                </button>
+                <button className="mrow" onClick={() => (close(), ctx.setHistOpen(true))}>
+                  AI 修改紀錄
+                </button>
+              </>
+            )}
+            <button className="mrow" onClick={() => (close(), isFolder ? toPage(page, ctx) : toFolder(page, ctx))}>
+              {isFolder ? `轉回${TYPE_NAME[page.prevType || "doc"]}` : "轉成資料夾"}
             </button>
             <AiSyncRow page={page} ctx={ctx} />
             <AiAutoRow page={page} ctx={ctx} />
@@ -814,6 +974,7 @@ function PageMenu({ page, ctx }) {
               className="mrow danger"
               onClick={() => {
                 close();
+                if (isFolder && ctx.kids(page.id).length) return setTrashing(true);
                 updatePage(page.id, { trashed: true, trashedAt: now() });
                 go(page.parentId ? "p/" + page.parentId : "");
               }}
@@ -826,6 +987,7 @@ function PageMenu({ page, ctx }) {
       )}
       {moving && <MoveDialog page={page} ctx={ctx} onClose={() => setMoving(false)} />}
       {exporting && <AiExportDialog page={page} ctx={ctx} onClose={() => setExporting(false)} />}
+      {trashing && <FolderTrashDialog page={page} ctx={ctx} onClose={() => setTrashing(false)} />}
     </div>
   );
 }
@@ -987,7 +1149,7 @@ function MoveDialog({ page, ctx, onClose }) {
     return false;
   };
   const targets = pages
-    .filter((p) => (p.type || "doc") === "doc" && !isGone(p) && !isDesc(p.id))
+    .filter((p) => ["doc", "folder"].includes(p.type || "doc") && !isGone(p) && !isDesc(p.id))
     .filter((p) => titleOf(p).toLowerCase().includes(q.toLowerCase()))
     .sort((a, b) => titleOf(a).localeCompare(titleOf(b)));
   const move = (parentId) => {
@@ -1037,6 +1199,9 @@ function HomeView({ ctx }) {
         </button>
         <button className="qcard" onClick={() => createPage({ blocks: planTemplate() })} title="預留目標、不做的事、已決定、待決定、變更紀錄等欄位">
           <span>📋</span>專案規劃
+        </button>
+        <button className="qcard" onClick={() => createPage({ type: "folder" })} title="只用來整理頁面，沒有內文">
+          <span>📁</span>資料夾
         </button>
       </div>
       <h2 className="h2">最近編輯</h2>
@@ -1671,6 +1836,7 @@ const PATHS = {
   cal: "M4 6h16v14H4zM4 10h16M9 3v4M15 3v4",
   plus: "M12 5v14M5 12h14",
   board: "M3 5h18v12H3zM8 21l4-4 4 4",
+  folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13",
   gear: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z",
   chev: "M9 6l6 6-6 6",

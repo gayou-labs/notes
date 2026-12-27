@@ -129,9 +129,9 @@ export default function InboxView({ ctx }) {
   );
 }
 
-function pageOptions(ctx, exclude) {
+function pageOptions(ctx, forParent = false) {
   return ctx.pages
-    .filter((p) => !ctx.isGone(p) && p.type !== "board" && p.id !== exclude)
+    .filter((p) => !ctx.isGone(p) && p.type !== "board" && (forParent || p.type !== "folder"))
     .map((p) => {
       const parent = p.parentId && ctx.byId[p.parentId];
       return { id: p.id, label: iconOf(p) + " " + titleOf(p) + (parent ? `（在「${titleOf(parent)}」裡）` : "") };
@@ -152,6 +152,7 @@ function ItemCard({ it, ctx, onDone }) {
   const target = ctx.byId[targetId];
   const isNew = it.action === "new";
   const opts = useMemo(() => pageOptions(ctx), [ctx.pages]); // eslint-disable-line react-hooks/exhaustive-deps
+  const parentOpts = useMemo(() => pageOptions(ctx, true), [ctx.pages]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 改寫：算出修改前後的差異
   useEffect(() => {
@@ -266,7 +267,7 @@ function ItemCard({ it, ctx, onDone }) {
           <span>放在：</span>
           <select value={parentId} onChange={(e) => setParentId(e.target.value)}>
             <option value="">最上層（會自動同步給 AI）</option>
-            {opts.map((o) => (
+            {parentOpts.map((o) => (
               <option key={o.id} value={o.id}>
                 {o.label}
               </option>
@@ -339,19 +340,20 @@ function ItemCard({ it, ctx, onDone }) {
         </p>
       )}
       {target?.type === "board" && <p className="err-text">白板不能用這種方式修改。</p>}
+      {target?.type === "folder" && <p className="err-text">這是資料夾，沒有內文，不能補充或修改。</p>}
       {err && <p className="err-text">{err}</p>}
       <div className="row-end">
         <button className="btn sm ghost" disabled={!!busy} onClick={doSkip}>
           略過
         </button>
         {!isNew && it.action && it.action !== "edit" && (
-          <button className="btn sm" disabled={!!busy || !target || target.type === "board"} onClick={doAsNew} title="不改原本的頁面，把建議存成它底下的新頁面">
+          <button className="btn sm" disabled={!!busy || !target || target.type === "board" || target.type === "folder"} onClick={doAsNew} title="不改原本的頁面，把建議存成它底下的新頁面">
             存成新頁面
           </button>
         )}
         <button
           className="btn sm primary"
-          disabled={!!busy || !it.action || (!isNew && (!target || target.type === "board")) || (it.action === "edit" && (!hunkRes || !okCount || target?.type !== "doc"))}
+          disabled={!!busy || !it.action || (!isNew && (!target || target.type === "board" || target.type === "folder")) || (it.action === "edit" && (!hunkRes || !okCount || target?.type !== "doc"))}
           onClick={doImport}
         >
           {busy || (isNew ? "匯入" : it.action === "append" ? "匯入（補充）" : it.action === "edit" ? `匯入（修改 ${hunkRes ? okCount : "…"} 處）` : "匯入（改寫）")}
