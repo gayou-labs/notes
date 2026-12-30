@@ -4,6 +4,7 @@
 import { firebaseConfig } from "./config.js";
 
 // 預覽版（/notes/preview/）用獨立的測試資料，不會動到正式資料
+export const IMAGE_CACHE = "notes-discuss-images"; // 討論附圖的快取
 export const CHANNEL = import.meta.env.VITE_CHANNEL === "preview" ? "preview" : "main";
 const NS = CHANNEL === "preview" ? "preview-" : "";
 
@@ -566,6 +567,7 @@ export async function clearDeviceStorage() {
   try {
     sessionStorage.clear();
   } catch {}
+  await globalThis.caches?.delete(IMAGE_CACHE).catch(() => {});
   // 筆記的離線快取（Firebase）和本機試用資料
   const del = (name) =>
     new Promise((res) => {

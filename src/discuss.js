@@ -2,15 +2,43 @@
 // 筆記工具讀進來顯示在側邊欄；你的回覆也寫回同一個資料夾，AI 之間可以互相看到。
 import { useSyncExternalStore } from "react";
 import { gh, isConfigured } from "./aisync.js";
-import { store, CHANNEL } from "./store.js";
+import { store, CHANNEL, IMAGE_CACHE } from "./store.js";
 
 const BASE = CHANNEL === "preview" ? "preview/" : ""; // 跟 aisync.js 一樣（不從那裡拿，避免互相引用時還沒準備好）
 export const DISCUSS = BASE + "discuss/";
 const ENDED = DISCUSS + "_ended/"; // 結束的討論：整串收成一個檔案，AI 不用再讀
-let state = { byPage: {}, ended: {}, images: {}, error: "", checkedAt: 0 };
+// 上次讀到的留言存在這台裝置：重新打開時先顯示，再到 GitHub 看有沒有新的（登出選「清除」時會一起清掉）
+const SAVED = "notes-discuss-cache" + (CHANNEL === "preview" ? "-preview" : "");
+const saved = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem(SAVED) || "null");
+    return v?.byPage && v.ended && v.images ? v : null;
+  } catch {
+    return null;
+  }
+})();
+let state = { byPage: saved?.byPage || {}, ended: saved?.ended || {}, images: saved?.images || {}, error: "", checkedAt: 0 };
+let saveTimer = 0;
+function saveSoon() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveNow, 300);
+}
+// 存檔還沒寫就關掉分頁的話，先寫完再走
+window.addEventListener("pagehide", () => saveTimer && saveNow());
+function saveNow() {
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+    try {
+      if (!isConfigured()) return localStorage.removeItem(SAVED);
+      // fresh（剛送出、GitHub 可能還沒列出來）只在這次開著的期間有效，不存：下次打開以 GitHub 上的為準
+      const text = JSON.stringify({ byPage: state.byPage, ended: state.ended, images: state.images }, (k, v) => (k === "fresh" ? undefined : v));
+      text.length < 1_500_000 ? localStorage.setItem(SAVED, text) : localStorage.removeItem(SAVED);
+    } catch {}
+}
 const subs = new Set();
 const set = (patch) => {
   state = { ...state, ...patch };
+  if (patch.byPage || patch.ended || patch.images) saveSoon();
   subs.forEach((f) => f());
 };
 const subscribe = (f) => (subs.add(f), () => subs.delete(f));
@@ -48,9 +76,20 @@ const nameOf = (src) => {
 const refsIn = (body) => [...String(body || "").matchAll(/!\[[^\]\n]*\]\(<?([^)>\n]+?)>?\)/g)].map((m) => nameOf(m[1]));
 export const findImage = (images, pageId, src) => images[pageId]?.[nameOf(src)] || null;
 const urls = new Map(); // sha -> blob 網址
+// 圖片下載過就存在這台裝置，下次不用再抓（內容不同 sha 就不同，不會拿到舊圖）
+async function imageBlob(img) {
+  const type = MIME[extOf(img.path)];
+  const box = await globalThis.caches?.open(IMAGE_CACHE).catch(() => null);
+  const key = `https://notes.local/${img.sha}`;
+  const hit = await box?.match(key).catch(() => null);
+  if (hit) return new Blob([await hit.arrayBuffer()], { type });
+  const blob = new Blob([b64ToBytes((await gh(`/git/blobs/${img.sha}`)).content)], { type });
+  box?.put(key, new Response(blob)).catch(() => {});
+  return blob;
+}
 export function loadImage(img) {
   if (!urls.has(img.sha)) {
-    const p = gh(`/git/blobs/${img.sha}`).then((b) => URL.createObjectURL(new Blob([b64ToBytes(b.content)], { type: MIME[extOf(img.path)] })));
+    const p = imageBlob(img).then((b) => URL.createObjectURL(b));
     p.catch(() => urls.delete(img.sha));
     urls.set(img.sha, p);
   }
@@ -87,12 +126,33 @@ export function parseComment(text) {
 }
 
 /* ---------- 從 GitHub 讀（收件匣讀檔時順便交給這裡，不另外多讀一次整個儲存庫） ---------- */
-const cache = new Map(); // key -> 留言
+const cache = new Map(Object.values(state.byPage).flat().map((c) => [c.key, c])); // key -> 留言
+// 同時處理好幾筆，最多 n 筆一起跑
+export async function pool(list, n, f) {
+  const out = [];
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, list.length) }, async () => {
+    while (i < list.length) {
+      const k = i++;
+      out[k] = await f(list[k], k);
+    }
+  }));
+  return out;
+}
+async function readComment(f, key, where, mainBranch) {
+  const [blob, cs] = await Promise.all([
+    gh(`/git/blobs/${f.sha}`),
+    gh(`/commits?path=${encodeURIComponent(f.path)}&sha=${encodeURIComponent(f.branch)}&per_page=1`).catch(() => null),
+  ]);
+  const at = Date.parse(cs?.[0]?.commit?.committer?.date || "") || timeFromName(f.path);
+  return { key, ...f, ...where, main: f.branch === mainBranch, mainBranch, at, ...parseComment(b64ToText(blob.content)) };
+}
 const removed = new Set();
 export async function loadDiscussFiles(found, mainBranch) {
   const out = {};
   const ended = {};
   const images = {};
+  const talk = [];
   const onMain = new Set(found.filter((f) => f.branch === mainBranch).map((f) => f.path));
   for (const f of found) {
     const key = `${f.branch}:${f.path}:${f.sha}`;
@@ -108,23 +168,17 @@ export async function loadDiscussFiles(found, mainBranch) {
       (ended[where.pageId] ||= []).push({ ...f, ...where, key });
       continue;
     }
-    let c = cache.get(key);
-    if (!c) {
-      try {
-        const blob = await gh(`/git/blobs/${f.sha}`);
-        let at = 0;
-        try {
-          const cs = await gh(`/commits?path=${encodeURIComponent(f.path)}&sha=${encodeURIComponent(f.branch)}&per_page=1`);
-          at = Date.parse(cs[0]?.commit?.committer?.date || "") || 0;
-        } catch {}
-        c = { key, ...f, ...where, main: f.branch === mainBranch, mainBranch, at: at || timeFromName(f.path), ...parseComment(b64ToText(blob.content)) };
-        cache.set(key, c);
-      } catch {
-        continue;
-      }
-    }
-    (out[c.pageId] ||= []).push(c);
+    talk.push({ f, key, where });
   }
+  const got = await pool(talk, 8, async ({ f, key, where }) => {
+    if (!cache.has(key)) {
+      const c = await readComment(f, key, where, mainBranch).catch(() => null);
+      if (!c) return null;
+      cache.set(key, c);
+    }
+    return cache.get(key);
+  });
+  for (const c of got) if (c && !removed.has(c.key)) (out[c.pageId] ||= []).push(c);
   for (const id in out) out[id].sort((a, b) => a.at - b.at || a.name.localeCompare(b.name));
   // 剛寫出去、GitHub 還沒列出來的留言先留著
   for (const [id, list] of Object.entries(state.byPage))
@@ -259,7 +313,8 @@ export async function deleteComment(c) {
     } catch {}
   }
   removed.add(c.key);
-  set({ byPage: { ...state.byPage, [c.pageId]: (state.byPage[c.pageId] || []).filter((x) => x.key !== c.key) } });
+  const left = Object.fromEntries(Object.entries(state.images[c.pageId] || {}).filter(([, i]) => !removed.has(i.key)));
+  set({ images: { ...state.images, [c.pageId]: left }, byPage: { ...state.byPage, [c.pageId]: (state.byPage[c.pageId] || []).filter((x) => x.key !== c.key) } });
 }
 
 /* ---------- 結束討論：整串收成一個檔案 ---------- */

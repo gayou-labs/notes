@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { store } from "./store.js";
 import { getConfig, isConfigured } from "./aisync.js";
-import { refreshInbox, isSynced } from "./inbox.js";
+import { refreshInbox, isSynced, useInbox } from "./inbox.js";
 import { useDiscuss, postComment, deleteComment, endDiscussion, readEnded, promptFor, preparePicture, findImage, loadImage } from "./discuss.js";
 import { findByText, jumpTo } from "./changes.js";
 import { titleOf, iconOf } from "./registry.js";
@@ -156,6 +156,8 @@ function Picture({ img, alt, name }) {
 
 export function DiscussPanel({ page, ctx, onClose }) {
   const dis = useDiscuss();
+  const inbox = useInbox();
+  const problem = dis.error || inbox.error;
   const list = dis.byPage[page.id] || [];
   const ended = dis.ended[page.id] || [];
   const [busy, setBusy] = useState("");
@@ -278,7 +280,7 @@ export function DiscussPanel({ page, ctx, onClose }) {
         <span className="grow" />
         {ready && synced && (
           <button className="ibtn xs" title="看有沒有新留言" disabled={!!busy} onClick={() => run("load", refreshInbox)}>
-            <span className={busy === "load" ? "dc-spin" : ""}>↻</span>
+            <span className={busy === "load" || inbox.loading ? "dc-spin" : ""}>↻</span>
           </button>
         )}
         <button className="ibtn xs" onClick={onClose} title="關閉">
@@ -318,7 +320,12 @@ export function DiscussPanel({ page, ctx, onClose }) {
 
           <MdImage.Provider value={picture}>
           <div className="rp-body dc-body" ref={body}>
-            {list.length === 0 && (
+            {list.length === 0 && !dis.checkedAt && !problem && (
+              <div className="dc-empty">
+                <p>正在讀取留言…</p>
+              </div>
+            )}
+            {list.length === 0 && dis.checkedAt > 0 && (
               <div className="dc-empty">
                 <p>還沒有人留言。按上面的「1 各自提建議」複製指令，貼給 Claude、GPT 或 Dot，它們的留言就會出現在這裡。</p>
               </div>
@@ -370,7 +377,7 @@ export function DiscussPanel({ page, ctx, onClose }) {
                   </button>
                 </div>
               ) : (
-                <button className={"btn sm dc-endbtn" + (next === "end" ? " next" : "")} onClick={() => setConfirmEnd(true)}>
+                <button className={"btn sm dc-endbtn" + (next === "end" ? " next" : "")} disabled={!dis.checkedAt} onClick={() => setConfirmEnd(true)}>
                   結束討論
                 </button>
               ))}
@@ -385,7 +392,7 @@ export function DiscussPanel({ page, ctx, onClose }) {
           </div>
 
           </MdImage.Provider>
-          {(err || dis.error) && <p className="err-text dc-err">{err || dis.error}</p>}
+          {(err || problem) && <p className="err-text dc-err">{err || problem}</p>}
           <div
             className={"dc-write" + (over ? " over" : "")}
             onDragOver={(e) => [...e.dataTransfer.types].includes("Files") && (e.preventDefault(), setOver(true))}

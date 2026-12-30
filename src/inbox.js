@@ -2,8 +2,8 @@
 // 筆記工具讀進來給你看，你按「匯入」才會真的改到筆記。AI 從頭到尾碰不到你的資料庫。
 import { useSyncExternalStore } from "react";
 import { store, uid16 } from "./store.js";
-import { gh, BASE, isConfigured } from "./aisync.js";
-import { isDiscussPath, loadDiscussFiles, setDiscussError } from "./discuss.js";
+import { gh, BASE, getConfig, isConfigured } from "./aisync.js";
+import { isDiscussPath, loadDiscussFiles, pool, setDiscussError } from "./discuss.js";
 import { newVer } from "./merge.js";
 import { actions, getPage, getPages, titleOf, linkedIds } from "./registry.js";
 
@@ -546,49 +546,47 @@ export const clearAutoNote = () => set({ autoNote: null });
 export function retryAuto() {
   if (isConfigured() && state.items.some((x) => !x.local)) runAuto().catch(() => {});
 }
+// 主分支的檔案清單和其他分支（同時問，不用一個等一個；主分支名稱記下來，不用每次問）
+let mainName = { repo: "", name: "" };
+async function readRepo(again = false) {
+  const { repo } = getConfig();
+  if (mainName.repo !== repo) mainName = { repo, name: (await gh("")).default_branch };
+  const main = mainName.name;
+  try {
+    const [tree, branches] = await Promise.all([gh(`/git/trees/${encodeURIComponent(main)}?recursive=1`), gh(`/branches?per_page=50`)]);
+    return { main, tree, branches };
+  } catch (e) {
+    mainName = { repo: "", name: "" }; // 主分支可能改過名字：重問一次
+    if (again || e.status !== 404) throw e;
+    return readRepo(true);
+  }
+}
 async function fetchRemote() {
-  const info = await gh("");
-  const main = info.default_branch;
+  const { main, tree, branches } = await readRepo();
   const found = []; // { branch, path, sha }
-  const ref = await gh(`/git/ref/heads/${encodeURIComponent(main)}`);
-  const commit = await gh(`/git/commits/${ref.object.sha}`);
-  const tree = await gh(`/git/trees/${commit.tree.sha}?recursive=1`);
   tree.tree.filter((t) => t.type === "blob" && isInboxFile(t.path)).forEach((t) => found.push({ branch: main, path: t.path, sha: t.sha }));
   const talk = tree.tree.filter((t) => t.type === "blob" && isDiscussPath(t.path)).map((t) => ({ branch: main, path: t.path, sha: t.sha }));
   // AI 開的分支（例如 Codex 的 PR）裡新增的收件匣檔案
-  const branches = await gh(`/branches?per_page=50`);
-  for (const b of branches) {
-    if (b.name === main) continue;
-    try {
-      const cmp = await gh(`/compare/${encodeURIComponent(main)}...${encodeURIComponent(b.name)}`);
-      (cmp.files || [])
-        .filter((f) => f.status !== "removed" && isInboxFile(f.filename))
-        .forEach((f) => found.push({ branch: b.name, path: f.filename, sha: f.sha }));
-      (cmp.files || [])
-        .filter((f) => f.status !== "removed" && isDiscussPath(f.filename))
-        .forEach((f) => talk.push({ branch: b.name, path: f.filename, sha: f.sha }));
-    } catch {}
-  }
+  await pool(branches.filter((b) => b.name !== main), 4, async (b) => {
+    const cmp = await gh(`/compare/${encodeURIComponent(main)}...${encodeURIComponent(b.name)}`).catch(() => null);
+    const files = (cmp?.files || []).filter((f) => f.status !== "removed");
+    files.filter((f) => isInboxFile(f.filename)).forEach((f) => found.push({ branch: b.name, path: f.filename, sha: f.sha }));
+    files.filter((f) => isDiscussPath(f.filename)).forEach((f) => talk.push({ branch: b.name, path: f.filename, sha: f.sha }));
+  });
   await loadDiscussFiles(talk, main).catch((e) => setDiscussError(e.message || String(e)));
   const old = new Map(state.items.map((it) => [it.key, it]));
-  const items = [];
-  for (const f of found) {
+  return pool(found, 6, async (f) => {
     const key = `${f.branch}:${f.path}:${f.sha}`;
-    if (old.has(key)) {
-      items.push(old.get(key));
-      continue;
-    }
-    const blob = await gh(`/git/blobs/${f.sha}`);
+    if (old.has(key)) return old.get(key);
+    // createdAt：這筆建議是什麼時候提出的（用來判斷之後你有沒有又改過那一頁）
+    const [blob, cs] = await Promise.all([
+      gh(`/git/blobs/${f.sha}`),
+      gh(`/commits?path=${encodeURIComponent(f.path)}&sha=${encodeURIComponent(f.branch)}&per_page=1`).catch(() => null),
+    ]);
     const text = b64ToText(blob.content);
-    // 這筆建議是什麼時候提出的（用來判斷之後你有沒有又改過那一頁）
-    let createdAt = 0;
-    try {
-      const cs = await gh(`/commits?path=${encodeURIComponent(f.path)}&sha=${encodeURIComponent(f.branch)}&per_page=1`);
-      createdAt = Date.parse(cs[0]?.commit?.committer?.date || "") || 0;
-    } catch {}
-    items.push({ key, ...f, main: f.branch === main, mainBranch: main, name: f.path.slice(INBOX.length), ...parseItem(text), raw: text, createdAt });
-  }
-  return items;
+    const createdAt = Date.parse(cs?.[0]?.commit?.committer?.date || "") || 0;
+    return { key, ...f, main: f.branch === main, mainBranch: main, name: f.path.slice(INBOX.length), ...parseItem(text), raw: text, createdAt };
+  });
 }
 
 // 自己貼上的建議（從 ChatGPT 對話複製回來的）
