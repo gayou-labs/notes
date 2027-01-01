@@ -69,9 +69,15 @@ const DOWN_X = 18,
   LIST_X = 30,
   LIST_Y = 12;
 
-function layout(root, rootText, mode) {
+// extra(分支)：審閱畫面用，回傳 { text, w } 讓那個分支多留一點空間
+export function layout(root, rootText, mode, extra) {
   const pos = {};
-  const size = (n) => measure(n === root ? rootText : n.text, n === root);
+  const size = (n) => {
+    const x = n !== root && extra?.(n);
+    if (!x) return measure(n === root ? rootText : n.text, n === root);
+    const s = measure(x.text, false);
+    return { w: s.w + x.w, h: Math.max(s.h, 38) };
+  };
   const kidsOf = (n) => (n.collapsed ? [] : n.children || []);
   const colorOf = (depth, i, color) => (depth === 0 ? COLORS[i % COLORS.length] : color);
   const S = new Map(); // id → 自己的大小、整串的大小
@@ -163,7 +169,7 @@ function layout(root, rootText, mode) {
   place(root, 0, 0, "#2F3437", 0, null, 1);
   return { pos, mode: "right" };
 }
-function linePath(p, n) {
+export function linePath(p, n) {
   if (n.dir === "list") {
     const x = p.x + 14,
       y = n.y + n.h / 2;
@@ -190,7 +196,7 @@ function bounds(L) {
   return { x, y, w: Math.max(...ps.map((p) => p.x + p.w)) - x, h: Math.max(...ps.map((p) => p.y + p.h)) - y };
 }
 // 回到中心時，畫面要放在哪；fit＝太大就縮小到看得到全部
-function homeView(L, r, fit) {
+export function homeView(L, r, fit) {
   const b = bounds(L);
   const p = L.pos.root;
   const k = fit ? Math.max(0.45, Math.min(1, (r.width - 48) / b.w, (r.height - 48) / b.h)) : 1;

@@ -58,6 +58,7 @@ const Board = lazyRetry(() => import("./Board.jsx"));
 const MindMap = lazyRetry(() => import("./MindMap.jsx"));
 const InboxView = lazyRetry(() => import("./Inbox.jsx"));
 const ReviewView = lazyRetry(() => import("./Review.jsx"));
+const MapReview = lazyRetry(() => import("./MapReview.jsx"));
 const GraphView = lazyRetry(() => import("./Links.jsx").then((m) => ({ default: m.GraphView })));
 
 const EMOJIS = "📝 📒 📓 📔 📕 📗 📘 📙 📚 📄 📋 📌 📎 🗂️ 🗓️ 📅 ⏰ ✅ ☑️ ⭐ 💡 🔖 🏷️ 🧠 💬 🎯 🚀 🛠️ 🔧 ⚙️ 💻 🖥️ 📱 🎨 🖌️ ✏️ 🖍️ 📷 🎬 🎵 🍀 🌱 🌸 🔥 💧 ☀️ 🌙 ❤️ 🧡 💛 💚 💙 💜 🖤 🏠 ✈️ 🍳 ☕ 🐱 🐶".split(" ");
@@ -903,8 +904,23 @@ function PageViewInner({ page, ctx }) {
           <IconPicker page={page} ctx={ctx} small />
           <TitleInput page={page} ctx={ctx} small />
         </div>
+        {!rv && (waiting.length > 0 || history.length > 0) && (
+          <div className="mm-chips">
+            {waiting.length > 0 && (
+              <button className="bl-chip rv-chip-btn" onClick={reviewFirst} title="在心智圖上一處一處接受或拒絕">
+                🤖 {waiting.length} 筆 AI 建議待審閱
+              </button>
+            )}
+            {history.length > 0 && (
+              <button className={"bl-chip" + (ctx.histOpen ? " on" : "")} onClick={() => ctx.setHistOpen(!ctx.histOpen)} title="這一頁的 AI 修改紀錄">
+                🤖 AI 修改 {history.length} 次
+              </button>
+            )}
+          </div>
+        )}
+        {rvErr && <p className="err-text mm-rverr">{rvErr}</p>}
         <Suspense fallback={<div className="loading">載入心智圖中…</div>}>
-          <MindMap page={page} theme={theme} />
+          {rv && rvItem ? <MapReview page={page} item={rvItem} review={rv} /> : <MindMap page={page} theme={theme} />}
         </Suspense>
         <ConflictBanner page={page} ctx={ctx} />
       </div>

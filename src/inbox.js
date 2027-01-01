@@ -3,6 +3,7 @@
 import { useSyncExternalStore } from "react";
 import { store, uid16 } from "./store.js";
 import { gh, BASE, getConfig, isConfigured } from "./aisync.js";
+import { applyMapHunks, appendMap, replaceMap } from "./mapedit.js";
 import { isDiscussPath, loadDiscussFiles, pool, setDiscussError } from "./discuss.js";
 import { newVer } from "./merge.js";
 import { actions, getPage, getPages, titleOf, linkedIds } from "./registry.js";
@@ -90,7 +91,7 @@ export function parseHunks(body) {
     const mid = line.match(/^\s*={3,}\s*(.*)$/);
     const close = /^\s*>{3,}\s*$/.test(line);
     if (!cur && open) {
-      const kind = /後面|after|插入|insert/i.test(open[1]) ? "after" : /前面|before/i.test(open[1]) ? "before" : "replace";
+      const kind = /底下|下面|子分支|under|child/i.test(open[1]) ? "under" : /搬|移到|移動|move/i.test(open[1]) ? "move" : /後面|after|插入|insert/i.test(open[1]) ? "after" : /前面|before/i.test(open[1]) ? "before" : "replace";
       cur = { kind, find: [], put: [] };
       part = "find";
     } else if (cur && part === "find" && mid) part = "put";
@@ -102,8 +103,8 @@ export function parseHunks(body) {
   return hunks.filter((h) => h.find);
 }
 export function hunksToText(hunks) {
-  const head = { replace: "<<<< 原文", after: "<<<< 插在這段後面", before: "<<<< 插在這段前面" };
-  return hunks.map((h) => `${head[h.kind]}\n${h.find}\n==== ${h.kind === "replace" ? "改成" : "新增"}\n${h.put}\n>>>>`).join("\n\n") + "\n";
+  const head = { replace: "<<<< 原文", after: "<<<< 插在這段後面", before: "<<<< 插在這段前面", under: "<<<< 加在這個分支底下", move: "<<<< 搬移這個分支" };
+  return hunks.map((h) => `${head[h.kind]}\n${h.find}\n==== ${h.kind === "replace" ? "改成" : h.kind === "move" ? "搬到這個分支底下" : "新增"}\n${h.put}\n>>>>`).join("\n\n") + "\n";
 }
 
 const inlineText = (content) => {
@@ -243,6 +244,10 @@ export async function applyHunks(blocks, hunks) {
   blocks = JSON.parse(JSON.stringify(blocks || []));
   const results = [];
   for (const h of hunks) {
+    if (h.kind === "under" || h.kind === "move") {
+      results.push({ ok: false, why: "這種寫法只能用在心智圖" });
+      continue;
+    }
     const findBlocks = (await mdToBlocks(h.find)).filter((b) => !blankText(inlineText(b.content)) || (b.children || []).length);
     const want = findBlocks.map((b) => norm(inlineText(b.content)));
     const putBlocks = h.put ? (await mdToBlocks(h.put)).filter((b) => !isSkippable(b)) : [];
@@ -504,7 +509,6 @@ async function autoCheck(it) {
   if (!target || !autoScope(target) || target.type === "board" || target.type === "folder") return null;
   if (target.id === openPageId()) return null; // 你正開著這一頁：先不動，等你離開再套用
   if (it.action === "edit") {
-    if (target.type !== "doc") return null;
     const res = await previewHunks(it, target);
     if (!res.every((r) => r.ok)) return null; // 有找不到的原文 → 交給你判斷
     if (res.some((r) => r.many)) return null; // 原文在頁面上出現不只一次 → 不知道要改哪裡，交給你判斷
@@ -645,6 +649,18 @@ function putBody(id, body, base = null) {
   lastPut[id] = body;
   return store.putContent(id, { body, clientId: "ai-inbox", savedAt: Date.now(), ver: newVer(), base });
 }
+// 心智圖的內容；還沒有內容就是一張空的
+const readMap = (body) => {
+  const map = body ? JSON.parse(body) : { root: { id: "root", text: "", children: [] } };
+  if (!map?.root) throw new Error("這張心智圖的內容格式看不懂，先不匯入");
+  return map;
+};
+const proposeMap = (map, it, page) => {
+  if (it.action === "edit") return applyMapHunks(map, it.hunks, titleOf(page), outlineToNodes);
+  const nodes = outlineToNodes(it.body);
+  return { map: it.action === "replace" ? replaceMap(map, nodes) : appendMap(map, nodes), results: null };
+};
+
 const parseBlocks = (body) => {
   if (!body) return [];
   const b = JSON.parse(body); // 內容壞掉就讓它丟錯，不要當成空白頁繼續
@@ -654,6 +670,7 @@ const parseBlocks = (body) => {
 
 // 預覽：每一處找不找得到
 export async function previewHunks(it, page) {
+  if (page.type === "mindmap") return applyMapHunks(readMap(await readBody(page.id)), it.hunks, titleOf(page), outlineToNodes).results;
   let old = [];
   try {
     old = JSON.parse((await readBody(page.id)) || "[]");
@@ -764,8 +781,15 @@ export function compactDiff(diff, ctx = 1) {
 // 開始審閱：記住是哪一筆建議、哪一頁、審閱開始時頁面的版本
 export async function startReview(it, targetId) {
   const page = getPage(targetId);
-  if (!page || page.type !== "doc") throw new Error("只有文件可以在頁面上審閱");
+  if (!page || !["doc", "mindmap"].includes(page.type)) throw new Error("只有文件和心智圖可以在頁面上審閱");
   const cur = await readCurrent(page.id);
+  if (page.type === "mindmap") {
+    const old = readMap(cur.body);
+    const r = proposeMap(old, it, page);
+    if (r.results && !r.results.some((x) => x.ok)) throw new Error("每一處的分支都找不到，沒有東西可以審閱");
+    set({ review: { key: it.key, pageId: page.id, ver: cur.ver, old, proposed: r.map, results: r.results } });
+    return page;
+  }
   const old = parseBlocks(cur.body);
   let proposed;
   let results = null;
@@ -799,10 +823,12 @@ export async function finishReview(it, finalBlocks, accepted) {
   if (new Blob([cur.body]).size >= 1_000_000) throw new Error("這一頁太大，沒辦法先留備份，這次先不套用");
   await store.putKV("ai-undo-" + logId, cur.body);
   await putBody(page.id, JSON.stringify(finalBlocks), cur.ver);
-  const links = linkedIds(finalBlocks);
-  if (links.join() !== (page.links || []).join()) actions.updatePage(page.id, { links });
+  if (page.type === "doc") {
+    const links = linkedIds(finalBlocks);
+    if (links.join() !== (page.links || []).join()) actions.updatePage(page.id, { links });
+  }
   actions.updatePage(page.id, {});
-  await addLog({ id: logId, at: Date.now(), from: it.from, action: it.action === "replace" ? "replace" : "edit", type: "doc", note: it.note, raw: it.raw, targetId: page.id, pageId: page.id, title: titleOf(page), hasBackup: true, count: accepted, reviewed: true });
+  await addLog({ id: logId, at: Date.now(), from: it.from, action: it.action === "replace" ? "replace" : "edit", type: page.type, note: it.note, raw: it.raw, targetId: page.id, pageId: page.id, title: titleOf(page), hasBackup: true, count: accepted, reviewed: true });
   await removeRemote(it, "審閱後套用").catch(() => {});
   drop(it.key);
   endReview();
@@ -850,14 +876,15 @@ export async function importItem(it, { targetId, parentId, asNew = false, _orig 
     await store.putKV(backupKey, before);
   };
   if (it.action === "edit") {
-    if (page.type !== "doc") throw new Error("只有文件可以只改某幾段；心智圖請用補充或改寫");
-    const old = parseBlocks(before);
-    const { blocks, results } = await applyHunks(old, it.hunks);
+    const isMap = page.type === "mindmap";
+    const r = isMap ? proposeMap(readMap(before), it, page) : await applyHunks(parseBlocks(before), it.hunks);
+    const { results } = r;
+    const next = isMap ? r.map : r.blocks;
     const okN = results.filter((r) => r.ok).length;
     if (!okN) throw new Error("每一處的原文都找不到，沒有東西可以套用");
     await backup();
-    await putBody(page.id, JSON.stringify(blocks), cur.ver);
-    const links = linkedIds(blocks);
+    await putBody(page.id, JSON.stringify(next), cur.ver);
+    const links = isMap ? page.links || [] : linkedIds(next);
     if (links.join() !== (page.links || []).join()) actions.updatePage(page.id, { links });
     actions.updatePage(page.id, {});
     await addLog({ ...logBase, pageId: page.id, title: titleOf(page), hasBackup: true, count: okN });
@@ -872,11 +899,7 @@ export async function importItem(it, { targetId, parentId, asNew = false, _orig 
     return page;
   }
   if (page.type === "mindmap") {
-    const { parseMap } = await import("./MindMap.jsx");
-    const map = before ? parseMap({ body: before }) : { root: { id: "root", text: "", children: [] } };
-    if (!map) throw new Error("這張心智圖的內容格式看不懂，先不匯入");
-    const nodes = outlineToNodes(it.body);
-    map.root.children = it.action === "replace" ? nodes : [...(map.root.children || []), ...nodes];
+    const { map } = proposeMap(readMap(before), it, page);
     await backup();
     await putBody(page.id, JSON.stringify(map), cur.ver);
   } else {

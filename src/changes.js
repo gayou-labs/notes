@@ -55,7 +55,7 @@ function flatNodes(map) {
   const out = [];
   const walk = (n, depth) => {
     for (const c of n.children || []) {
-      out.push({ id: c.id, sig: c.text || "", text: c.text || "（空白）", depth });
+      out.push({ id: c.id, sig: c.text || "", text: c.text || "（空白）", depth, up: n.id, upText: depth ? n.text || "（空白）" : "中心" });
       walk(c, depth + 1);
     }
   };
@@ -89,7 +89,10 @@ export function computeChanges(type, beforeBody, afterBody) {
   B.forEach((x) => {
     const o = am.get(x.id);
     if (!o) !x.empty && out.push({ kind: "add", id: x.id, newText: x.text });
-    else if (o.sig !== x.sig) out.push({ kind: "mod", id: x.id, oldText: o.text, newText: x.text });
+    else if (o.sig !== x.sig || o.up !== x.up) {
+      const moved = o.up !== x.up;
+      out.push({ kind: "mod", id: x.id, oldText: o.text + (moved ? `（在「${o.upText}」底下）` : ""), newText: x.text + (moved ? `（搬到「${x.upText}」底下）` : "") });
+    }
   });
   A.forEach((x, i) => {
     if (bm.has(x.id) || x.empty) return;

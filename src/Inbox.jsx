@@ -169,7 +169,7 @@ function ItemCard({ it, ctx, onDone }) {
   // 只改某幾段：檢查每一處找不找得到原文
   useEffect(() => {
     setHunkRes(null);
-    if (it.action !== "edit" || !target || target.type !== "doc") return;
+    if (it.action !== "edit" || !target || !["doc", "mindmap"].includes(target.type)) return;
     let dead = false;
     previewHunks(it, target)
       .then((r) => !dead && setHunkRes(r))
@@ -218,7 +218,7 @@ function ItemCard({ it, ctx, onDone }) {
       const p = await startReview(it, targetId);
       location.hash = "#/p/" + p.id;
     }, "準備中…");
-  const canReview = !isNew && ["edit", "append", "replace"].includes(it.action) && target?.type === "doc" && (it.action !== "edit" || okCount > 0);
+  const canReview = !isNew && ["edit", "append", "replace"].includes(it.action) && ["doc", "mindmap"].includes(target?.type) && (it.action !== "edit" || okCount > 0);
   const doSkip = () => {
     if (it.restored && !confirm("略過後這筆建議就會刪掉，不能再匯入。確定嗎？")) return;
     run(() => skipItem(it), "略過中…");
@@ -304,14 +304,14 @@ function ItemCard({ it, ctx, onDone }) {
           {it.action === "edit" && (
             <>
               {!target && <div className="muted sm">選好頁面後會檢查每一處找不找得到</div>}
-              {target && target.type !== "doc" && <div className="err-text">只有文件可以只改某幾段</div>}
+              {target && !["doc", "mindmap"].includes(target.type) && <div className="err-text">只有文件和心智圖可以只改某幾處</div>}
               {it.hunks.map((h, i) => {
                 const r = hunkRes && hunkRes[i];
                 return (
                   <div key={i} className="hunk">
                     <div className="hunk-head">
-                      第 {i + 1} 處：{h.kind === "replace" ? (h.put ? "修改" : "刪除") : h.kind === "after" ? "在這段後面插入" : "在這段前面插入"}
-                      {r && (r.ok ? <span className={r.many ? "bad-tag" : "ok-tag"}>{r.many ? "⚠ 頁面上有好幾處一樣，會改第一處" : r.approx ? "✓ 找到了（在一段的中間，會插在這一段的" + (h.kind === "after" ? "後面）" : "前面）") : "✓ 找到了"}</span> : <span className="bad-tag">✗ {r.why}</span>)}
+                      第 {i + 1} 處：{h.kind === "replace" ? (h.put ? "修改" : "刪除") : h.kind === "after" ? "在這段後面插入" : h.kind === "under" ? "加在這個分支底下" : h.kind === "move" ? "搬到另一個分支底下" : "在這段前面插入"}
+                      {r && (r.ok ? <span className={r.many ? "bad-tag" : "ok-tag"}>{r.many ? target?.type === "mindmap" ? "⚠ 有好幾個同名的分支，會用第一個" : "⚠ 頁面上有好幾處一樣，會改第一處" : r.approx ? "✓ 找到了（在一段的中間，會插在這一段的" + (h.kind === "after" ? "後面）" : "前面）") : "✓ 找到了"}</span> : <span className="bad-tag">✗ {r.why}</span>)}
                     </div>
                     <pre className="diff">
                       {h.find.split("\n").map((t, j) => (
@@ -321,7 +321,7 @@ function ItemCard({ it, ctx, onDone }) {
                       ))}
                       {h.put.split("\n").filter((t, j, a) => h.put || a.length > 1).map((t, j) => (
                         <div key={"p" + j} className="d-add">
-                          {"+ " + t}
+                          {(h.kind === "move" ? "→ " : "+ ") + t}
                         </div>
                       ))}
                     </pre>
@@ -366,7 +366,7 @@ function ItemCard({ it, ctx, onDone }) {
         )}
         <button
           className="btn sm primary"
-          disabled={!!busy || !it.action || (!isNew && (!target || target.type === "board" || target.type === "folder")) || (it.action === "edit" && (!hunkRes || !okCount || target?.type !== "doc"))}
+          disabled={!!busy || !it.action || (!isNew && (!target || target.type === "board" || target.type === "folder")) || (it.action === "edit" && (!hunkRes || !okCount))}
           onClick={doImport}
         >
           {busy || (isNew ? "匯入" : it.action === "append" ? "匯入（補充）" : it.action === "edit" ? `匯入（修改 ${hunkRes ? okCount : "…"} 處）` : "匯入（改寫）")}
